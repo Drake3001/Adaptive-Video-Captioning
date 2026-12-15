@@ -44,6 +44,7 @@ import math
 from array import array
 from collections import deque
 from dataclasses import dataclass
+from typing import Protocol
 
 import cv2
 import numpy as np
@@ -125,6 +126,15 @@ class ActivityTimeline:
         return np.arange(len(self.timestamps), dtype=np.int64)
 
 
+class ScorerFactory(Protocol):
+    """Builds the scorer for one video: ``fps`` is the stream's average rate,
+    ``frame_period`` its nominal frame interval in seconds (``None``: unknown)."""
+
+    def __call__(
+        self, fps: float, config: ActivityScoringConfig, *, frame_period: float | None
+    ) -> ActivityScorer: ...
+
+
 def ema_alpha(tau_seconds: float, fps: float) -> float:
     """Per-frame EMA factor for time constant ``tau_seconds`` at ``fps``."""
     return 1.0 - math.exp(-1.0 / (fps * tau_seconds))
@@ -145,17 +155,19 @@ class ActivityScorer:
     Otherwise (variable frame rate) the averages follow the real time: the
     previous frame is first held for the part of the gap beyond one local
     frame step, then the new frame enters with a step of ``min(gap, local
-    step)``. The local step is the median of the last few gaps between frames,
-    or ``frame_period`` before any gap is known (the stream's nominal rate,
-    e.g. ffprobe's ``r_frame_rate``; ``1 / fps`` by default). It deliberately
-    does not depend on the average rate of the whole video, which long gaps
-    lower arbitrarily. A long freeze therefore settles both averages on the
-    frozen picture and the next change scores like a cut, also when the gap
-    comes first; a zero gap leaves the averages unchanged.
+    step)``. The local step is the median of the last few frame intervals, or
+    ``frame_period`` before any is known (the stream's nominal rate, e.g.
+    ffprobe's ``r_frame_rate``; ``1 / fps`` by default). Only gaps up to
+    ``slow_tau_seconds`` count as frame intervals; longer ones are freezes
+    and never set the step, also when several come first. The step
+    deliberately does not depend on the average rate of the whole video,
+    which long gaps lower arbitrarily. A long freeze therefore settles both
+    averages on the frozen picture and the next change scores like a cut; a
+    zero gap leaves the averages unchanged.
     """
 
     RECENT_GAPS = 15
-    """Gaps whose median gives the local frame step of a variable-rate stream."""
+    """Frame intervals whose median gives the local step of a variable-rate stream."""
 
     def __init__(
         self,
@@ -201,7 +213,7 @@ class ActivityScorer:
             cv2.addWeighted(small, self._slow_alpha, self._slow, 1.0 - self._slow_alpha, 0, dst=self._slow)
         else:
             self._advance(small, max(gap, 0.0))
-        if gap > 0:
+        if 0 < gap <= self.config.slow_tau_seconds:
             self._gaps.append(gap)
         self._previous = small
         difference = cv2.absdiff(self._fast, self._slow)

@@ -10,8 +10,13 @@ turns that sequence into the times the samplers use:
 - A frame without a PTS is placed one nominal frame period after the
   previous one (the first frame at 0). If the first PTS arrives later, the
   origin is chosen so that this frame keeps its extrapolated time.
-- Times never go backwards: a PTS earlier than the previous frame's time is
-  raised to it. Equal times are kept (they are valid for the allocators).
+- Times never go backwards. A PTS slightly earlier than the previous frame's
+  time (jitter, reordering) is raised to it; equal times are kept (they are
+  valid for the allocators). A clear jump back, more than ``RESET_SECONDS``
+  and more than ``RESET_PERIODS`` frame periods (e.g. files concatenated
+  byte-wise, whose second part starts its clock again), starts a new
+  segment: its first frame is placed one period after the previous frame
+  and the following frames keep their spacing from there.
 
 :func:`constant_rate_times` is the constant-frame-rate guard: if every time is
 within half a frame period of ``index / fps``, the exact ``index / fps``
@@ -32,6 +37,10 @@ import numpy as np
 CFR_TOLERANCE = 0.5
 """Largest deviation from ``index / fps``, in frame periods, still treated as constant rate."""
 
+RESET_SECONDS = 0.5
+RESET_PERIODS = 2.0
+"""A PTS this far before the previous frame (both limits) is a clock reset, not jitter."""
+
 
 class PresentationClock:
     """Streaming conversion of raw PTS values (seconds or ``None``) to frame times."""
@@ -44,7 +53,9 @@ class PresentationClock:
         self.missing = 0
         """Frames without a PTS (placed one period after the previous frame)."""
         self.reordered = 0
-        """Frames whose PTS was earlier than the previous frame's time."""
+        """Frames whose PTS was slightly earlier than the previous frame's time."""
+        self.resets = 0
+        """Clock resets: new segments whose origin was shifted."""
         self._origin: float | None = None
 
     def __len__(self) -> int:
@@ -61,8 +72,14 @@ class PresentationClock:
                 self._origin = pts - expected
             time = pts - self._origin
             if self.times and time < self.times[-1]:
-                self.reordered += 1
-                time = self.times[-1]
+                back = self.times[-1] - time
+                if back > RESET_SECONDS and back > RESET_PERIODS * self.period:
+                    self.resets += 1
+                    self._origin = pts - expected
+                    time = expected
+                else:
+                    self.reordered += 1
+                    time = self.times[-1]
         self.times.append(time)
         return time
 

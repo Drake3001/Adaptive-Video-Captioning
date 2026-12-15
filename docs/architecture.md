@@ -80,8 +80,9 @@ write_results(results, "output/results.json")
 - `aclose()` (or leaving `async with`) refuses new runs, waits for every
   started one and then closes the clients `from_config` created, once. All
   calls share one closing task: a cancelled caller (also cancelled
-  repeatedly, e.g. in `__aexit__`) waits for it before re-raising its
-  cancellation, and later calls wait for it too and see its error, if any.
+  repeatedly, e.g. in `__aexit__`, or in the very loop turn in which closing
+  finishes) waits for it before re-raising its cancellation, and later calls
+  wait for it too and see its error, if any.
 - Importing the package imports neither the `openai` SDK nor `httpx` and
   changes no logging settings; the SDK is imported when a model client is
   created (it then applies `OPENAI_LOG`). The CLI caps those loggers.
@@ -119,12 +120,18 @@ write_results(results, "output/results.json")
    before. Otherwise the measured times are used: smoothing, proportional
    windows and `min_interval_seconds` use seconds, Gaussian peaks are placed
    in seconds, and the activity averages follow real time. Their step is the
-   local frame interval (the median of the last 15 gaps, or the stream's
-   nominal `r_frame_rate` before any gap is known), never the average rate
-   of the whole video, which long gaps lower arbitrarily. A long freeze
-   therefore settles the averages on the frozen picture and the next change
-   scores like a cut, also when the gap comes first. The second decoding
-   pass must reproduce the first pass's times or the task fails.
+   local frame interval (the median of the last 15 gaps of at most
+   `scoring.slow_tau_seconds`, or the stream's nominal `r_frame_rate` before
+   any such gap is known), never the average rate of the whole video, which
+   long gaps lower arbitrarily; longer gaps are freezes and never set the
+   step, even when several come first. A long freeze therefore settles the
+   averages on the frozen picture and the next change scores like a cut.
+   A clear jump of the clock back (more than 0.5 s and two frame periods,
+   e.g. byte-wise concatenated files whose second part starts at 0 again)
+   starts a new segment one period after the previous frame, keeping the
+   spacing within the segment; the duration is extended to cover the last
+   frame time if the probe reported less. The second decoding pass must
+   reproduce the first pass's times or the task fails.
 
    The video stream is chosen once per file, the same way for probing and
    decoding: cover art (`attached_pic`) is skipped, the first stream marked
@@ -132,8 +139,9 @@ write_results(results, "output/results.json")
    automatic choice, the largest picture, is not used.)
 
    Limits: a frame without a PTS is placed one nominal period after the
-   previous frame, and a PTS earlier than the previous frame's time is raised
-   to it (times never decrease). Timing jitter below half a frame period is
+   previous frame, and a PTS slightly earlier than the previous frame's time
+   is raised to it (times never decrease); the real gap between reset
+   segments is unknown and becomes one period. Timing jitter below half a frame period is
    ignored on constant-rate streams. A change right after a long gap at the
    very start relies on `r_frame_rate`; if that is implausible (e.g. a
    container's 1000 FPS time base) the first such change scores weaker.
@@ -218,11 +226,12 @@ write_results(results, "output/results.json")
     file; on failure the snapshot and the `.part` file are removed.
   - Existing files (`download=False`; symlinks are followed, the snapshot is
     never a link): a hard link in the video directory. If that is impossible
-    and the file lies on a read-only filesystem (e.g. a `:ro` mount), the
-    file's real path is read directly, with no copy, as nothing can change
-    it. Otherwise a `0600` copy is made, in a private temporary directory
-    when the video directory is not writable (e.g. mode `0555`). Reading
-    needs no write access and never creates the video directory.
+    a private `0600` copy is always made, also on a read-only mount: a `:ro`
+    bind mount can have a writable alias elsewhere where another process may
+    rename a new file into place. The copy goes to the video directory, or
+    to the system temporary directory when the video directory is not
+    writable (e.g. mode `0555` or a `:ro` mount). Reading needs no write
+    access and never creates the video directory.
   - Hard links share the file's inode, so writers must replace video files
     atomically (`rename`) and never modify them in place. Copies are only
     made where links are impossible and cost the full file size in I/O and

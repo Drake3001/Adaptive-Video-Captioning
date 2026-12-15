@@ -161,6 +161,13 @@ class PresentationClockTests(unittest.TestCase):
         np.testing.assert_allclose(times, [0.0, 0.1, 0.2, 0.3, 2.0, 2.1])
         self.assertEqual(clock.missing, 4)
 
+    def test_a_clear_jump_back_starts_a_new_segment(self) -> None:
+        clock = PresentationClock(10.0)
+        # 1.0 s back is a reset; then equal PTS, 0.05 s of jitter and a forward gap.
+        times = [clock.next(p) for p in (0.0, 0.5, 1.0, 0.0, 0.1, 0.1, 0.05, 3.0)]
+        np.testing.assert_allclose(times, [0.0, 0.5, 1.0, 1.1, 1.2, 1.2, 1.2, 4.1])
+        self.assertEqual((clock.resets, clock.reordered), (1, 1))
+
     def test_times_never_go_backwards(self) -> None:
         clock = PresentationClock(10.0)
         self.assertEqual([clock.next(p) for p in (0.0, 0.5, 0.3, 0.5)], [0.0, 0.5, 0.5, 0.5])
@@ -447,6 +454,56 @@ class RealGapAndStreamTests(unittest.TestCase):
                 self.assertEqual((meta.width, meta.height), size)
                 self.assertEqual(first.shape[:2], size[::-1])
                 np.testing.assert_allclose(first[0, 0], bgr, atol=4)
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe not on PATH")
+class RealSegmentTests(unittest.TestCase):
+    """A clock that starts again mid-file and a run of long gaps at the start."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        d = cls.dir = Path(cls._tmp.name)
+        _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=1.2",
+                "-c:v", "libx264", "-bf", "0", str(d / "part.ts"))
+        part = (d / "part.ts").read_bytes()
+        (d / "joined.ts").write_bytes(part + part)  # the second half starts at PTS 0 again
+        # Black at 0 and 100.1 s, white from 200.2 s: two 100 s gaps come first.
+        _ffmpeg("-f", "lavfi", "-i", "color=black:size=128x96:rate=10:duration=30",
+                "-vf", "negate=enable='gte(n,2)',setpts='PTS+1000*gte(N,1)+1000*gte(N,2)'",
+                "-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "0", str(d / "freeze2.mp4"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def test_concatenated_segments_continue_the_clock_in_both_passes(self) -> None:
+        video = self.dir / "joined.ts"
+        expected = [round(i / 10, 6) for i in range(24)]
+        reference = list(FFmpegReader().iter_timed_frames(video, max_dim=512))
+        for max_frames, passes in ((30, 1), (4, 2)):
+            with self.subTest(max_frames=max_frames):
+                reader = CountingReader()
+                result = AdaptiveSampler(reader).sample(video, _proportional(max_frames))
+                self.assertEqual(reader.passes, passes)
+                self.assertEqual((result.metadata.frame_count, result.metadata.duration_sec), (24, 2.4))
+                for frame in result.frames:
+                    self.assertAlmostEqual(frame.timestamp, expected[frame.index])
+                    np.testing.assert_array_equal(frame.image, reference[frame.index].image)
+                self.assertTrue(any(frame.timestamp >= 1.2 for frame in result.frames))
+
+    def test_a_run_of_long_gaps_at_the_start_does_not_set_the_ema_step(self) -> None:
+        scorers: list[ActivityScorer] = []
+
+        def factory(fps, config, *, frame_period):
+            scorers.append(ActivityScorer(fps, config, frame_period=frame_period))
+            return scorers[-1]
+
+        result = AdaptiveSampler(scorer_factory=factory).sample(self.dir / "freeze2.mp4", _proportional(1))
+        activity = scorers[0].finish().activity
+        self.assertTrue(np.all(activity[:2] == 0), activity[:4])
+        self.assertGreater(activity[2], 0.5, activity[:4])
+        self.assertGreaterEqual(result.frames[0].timestamp, 200.2)
 
 
 class StreamSelectionTests(unittest.TestCase):

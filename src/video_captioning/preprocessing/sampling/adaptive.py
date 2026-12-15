@@ -85,8 +85,8 @@ from video_captioning.preprocessing.sampling.allocation import (
 )
 from video_captioning.preprocessing.sampling.activity import (
     ActivityScorer,
-    ActivityScoringConfig,
     ActivityTimeline,
+    ScorerFactory,
 )
 from video_captioning.preprocessing.sampling.change_detector import DetectorState
 from video_captioning.preprocessing.sampling.proportional import (
@@ -162,10 +162,12 @@ def _effective_fps(fps: float, duration: float, frame_count: int) -> float:
 
 
 def _decoded_metadata(metadata: VideoMetadata, times: np.ndarray, native_fps: float) -> VideoMetadata:
-    """Frame count from the decoder; when the probe had no duration, the last
-    frame's time plus one period (``decoded / fps`` at a constant rate)."""
+    """Frame count from the decoder. The duration is the probe's, unless it is
+    missing or shorter than the frame times (e.g. byte-wise concatenated
+    segments): then the last frame's time plus one period, so every frame time
+    lies within the duration (``decoded / fps`` at a constant rate)."""
     duration = metadata.duration_sec
-    if duration <= 0 and native_fps > 0 and times.size:
+    if native_fps > 0 and times.size and (duration <= 0 or float(times[-1]) >= duration):
         duration = float(times[-1]) + 1.0 / native_fps
     return metadata.model_copy(update={"duration_sec": duration, "frame_count": int(times.size)})
 
@@ -177,13 +179,16 @@ class AdaptiveSampler:
         *,
         detector_factory: Callable[[], DetectorState] = DetectorState,
         allocator: FrameAllocator[GaussianCandidates] | None = None,
-        scorer_factory: Callable[..., ActivityScorer] = ActivityScorer,
+        scorer_factory: ScorerFactory = ActivityScorer,
         proportional_factory: Callable[
             [ProportionalAllocationConfig], FrameAllocator[ActivityTimeline]
         ] = ProportionalAllocator,
     ) -> None:
         """``allocator`` serves ``gaussian``; ``proportional`` builds its allocator
-        and scorer per call from the configuration with the two factories."""
+        and scorer per call from the configuration with the two factories.
+        ``scorer_factory`` is called as ``(fps, scoring_config, frame_period=...)``
+        (see :class:`~video_captioning.preprocessing.sampling.activity.ScorerFactory`),
+        with the reader's ``nominal_fps`` as the frame period when it has one."""
         self.reader = reader or FFmpegReader()
         self.detector_factory = detector_factory
         self.allocator = allocator or GaussianAllocator()

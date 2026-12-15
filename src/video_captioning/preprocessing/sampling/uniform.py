@@ -43,8 +43,11 @@ class UniformSampler:
             targets = list(range(0, metadata.frame_count, step))
             if max_frames is not None:
                 targets = targets[:max_frames]
-            for frame_index, image in self.reader.read_at(video_path, targets, max_dim=max_dim):
-                frames.append(Frame(index=len(frames), timestamp=frame_index / native_fps, image=image))
+            with closing(self.reader.read_at(video_path, targets, max_dim=max_dim)) as seeked:
+                for frame_index, image in seeked:
+                    frames.append(
+                        Frame(index=len(frames), timestamp=frame_index / native_fps, image=image)
+                    )
         else:
             with closing(self.reader.iter_frames(video_path, max_dim=max_dim, step=step)) as decoded:
                 for frame_index, image in decoded:

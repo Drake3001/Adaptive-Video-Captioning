@@ -60,7 +60,7 @@ rejected (including typos inside sections), as is the old flat layout
 | `reading.max_dim` | `512` | ≥ 16 | Longest edge of each decoded frame in pixels |
 | `sampling.method` | `adaptive` | `adaptive` \| `uniform` | `adaptive`: FFmpeg decoding and change-based selection (needs `ffmpeg` and `ffprobe`); `uniform`: OpenCV, fixed rate |
 | `sampling.fps` | `1.0` | > 0 | `uniform` only: target sampling rate |
-| `sampling.max_frames` | `240` | ≥ 1 or `null` | Cap before pruning (`uniform`) or on selected frames (`adaptive`); `null` disables |
+| `sampling.max_frames` | `240` | ≥ 1 or `null` | Cap before pruning (`uniform`) or on selected frames (`adaptive`); `null` disables. For `adaptive` it also bounds memory: at most `max_frames` + 16 decoded frames are held, at the cost of a second decoding pass for long or busy videos; with `null` all candidate frames are held |
 | `sampling.context_frames` | `4` | ≥ 0 | `adaptive` only: background context frames to keep |
 | `sampling.seed` | `null` | integer or `null` | `adaptive` only: fixes the random selection for reproducible runs |
 | `pruning.threshold` | `5.0` | ≥ 0 | `uniform` only: mean absolute-difference threshold for dropping near-duplicates |

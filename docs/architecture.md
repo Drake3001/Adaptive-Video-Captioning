@@ -37,8 +37,8 @@ All implementation code is in `src/video_captioning/`.
 | `workflow/errors.py` | Converts exceptions into short, redacted `Category: detail` messages for results, reports and logs |
 | `io/` | JSON input and output, video download and local lookup, report viewer and optional Drive upload |
 | `preprocessing/` | Public API: `PreprocessingConfig` (`reading`, `sampling`, `pruning`, `encoding`), `VideoProcessor(config).process(path)` and the picklable `process_video`; needs no API keys |
-| `preprocessing/readers/` | `OpenCVReader` (seek or sequential decoding) and `FFmpegReader` (streaming pipe, ffprobe metadata); both scale frames to `reading.max_dim` |
-| `preprocessing/sampling/` | `UniformSampler` (fixed rate) and `AdaptiveSampler` (visual-change detector, padding, context frames, optional seed) |
+| `preprocessing/readers/` | `OpenCVReader` (seek or sequential decoding) and `FFmpegReader` (streaming pipe, ffprobe metadata; the process is killed and reaped with bounded waiting when a consumer stops early); both scale frames to `reading.max_dim` and are closed deterministically by the samplers |
+| `preprocessing/sampling/` | `UniformSampler` (fixed rate) and `AdaptiveSampler` (visual-change detector, padding, context frames, optional seed; selection on lightweight per-frame marks, images bounded by `max_frames` via an optional second decoding pass) |
 | `preprocessing/pruning.py`, `preprocessing/encoding.py` | Mean absolute-difference pruning (uniform only); shared JPEG grid/frame encoding |
 | `inference/` | Public API for model access. `VideoAnalyzer` (grid or frames messages, frames prompt variant, JSON parsing, validation to `VideoAnalysis`) and `Captioner` (style templates, per-style model and temperature); both depend only on the `ChatModel` protocol |
 | `inference/client.py`, `config.py`, `settings.py` | The only `openai` SDK client code (`AsyncChatClient`/`ChatClient`, closable); provider resolution; `ModelSettings` (pydantic-settings, keys as `SecretStr`) from the environment / `credentials/.env` |

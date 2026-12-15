@@ -15,6 +15,10 @@ from video_captioning.preprocessing.readers.scaling import scaled_dims
 from video_captioning.preprocessing.types import PreprocessingError, VideoMetadata, metric
 
 
+EXIT_TIMEOUT_SEC = 5.0
+"""Upper bound for waiting on an ffmpeg process to exit."""
+
+
 def ensure_ffmpeg() -> tuple[str, str]:
     """Return (ffmpeg, ffprobe) paths or raise if either is missing."""
     ffmpeg = shutil.which("ffmpeg")
@@ -128,20 +132,46 @@ class FFmpegReader:
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         if proc.stdout is None:
-            proc.kill()
-            proc.wait()
+            _stop(proc, early=True)
             raise PreprocessingError(f"ffmpeg failed to open stdout pipe for {video_path}")
 
+        finished = False
         try:
             while True:
                 raw = proc.stdout.read(frame_bytes)
                 if not raw or len(raw) < frame_bytes:
                     break
                 yield np.frombuffer(raw, dtype=np.uint8).reshape(target_h, target_w, 3).copy()
+            finished = True
         finally:
-            proc.stdout.close()
-            return_code = proc.wait()
-            if return_code != 0:
-                raise PreprocessingError(
-                    f"ffmpeg decode failed for {video_path} (exit {return_code})"
-                )
+            # Runs on normal end, on close() by the consumer and on errors. Nothing
+            # is raised here, so an early stop (which makes ffmpeg exit with
+            # SIGPIPE/SIGKILL) never replaces the consumer's own exception.
+            return_code = _stop(proc, early=not finished)
+        if return_code is None:
+            raise PreprocessingError(f"ffmpeg did not exit after decoding {video_path}")
+        if return_code != 0:
+            raise PreprocessingError(
+                f"ffmpeg decode failed for {video_path} (exit {return_code})"
+            )
+
+
+def _stop(proc: subprocess.Popen[bytes], *, early: bool) -> int | None:
+    """Close the pipe and reap ffmpeg with bounded waiting; returns the exit code.
+
+    After a complete read ffmpeg is given ``EXIT_TIMEOUT_SEC`` to exit on its own.
+    On an early stop (or if it does not exit) it is killed. ``None`` means the
+    process could not be reaped in time; it is then left to the OS.
+    """
+    if proc.stdout is not None:
+        proc.stdout.close()
+    if not early:
+        try:
+            return proc.wait(timeout=EXIT_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            pass
+    proc.kill()
+    try:
+        return proc.wait(timeout=EXIT_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        return None

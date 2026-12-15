@@ -22,11 +22,11 @@ from pathlib import Path
 import fire
 import structlog
 
-from video_captioning.io.api import configure_logging, load_input
+from video_captioning.cli_logging import configure_cli_logging
 from video_captioning.schemas import VideoTask, require_valid_tasks
-from video_captioning.workflow.errors import public_error
+from video_captioning.pipeline.errors import public_error
 from video_captioning.benchmarks.preprocessing import benchmark_preprocessing_config
-from video_captioning.io.download import resolve_video_path
+from video_captioning.storage import VideoStore, read_tasks
 from video_captioning.inference import (
     AsyncChatClient,
     ChatClient,
@@ -48,7 +48,8 @@ from video_captioning.preprocessing.config import (
     DEFAULT_TARGET_FPS,
 )
 from video_captioning.preprocessing.types import PreprocessingError
-from video_captioning.workflow.execution import ConcurrencyConfig, StageWorkers, run_ordered_tasks
+from video_captioning.config import ConcurrencyConfig
+from video_captioning.pipeline.execution import StageWorkers, run_ordered_tasks
 
 log = structlog.get_logger(__name__)
 
@@ -150,7 +151,7 @@ def process_task(
     task_id = task.task_id
     t0 = time.perf_counter()
 
-    video_path = resolve_video_path(task, videos_dir, skip_download)
+    video_path = VideoStore(videos_dir, download=not skip_download).fetch(task)
     t1 = time.perf_counter()
 
     config = benchmark_preprocessing_config(
@@ -299,7 +300,7 @@ async def run_model_benchmark_task(
     task_id = task.task_id
     t0 = time.perf_counter()
 
-    video_path = await workers.download(task, videos_dir, skip_download)
+    video_path = await workers.download(task)
     t1 = time.perf_counter()
 
     preprocessed = await workers.preprocess(task_id, video_path, preprocessing)
@@ -404,7 +405,8 @@ async def run_model_benchmark_tasks(
             preprocessing=preprocessing,
         )
 
-    return await run_ordered_tasks(tasks, concurrency, run_one, on_error)
+    videos = VideoStore(videos_dir, download=not skip_download)
+    return await run_ordered_tasks(tasks, concurrency, run_one, on_error, videos=videos)
 
 
 async def _run_parallel_benchmark(
@@ -458,7 +460,7 @@ def main(
     max_inference_workers: int = 3,
 ) -> None:
     """Benchmark preprocessing plus model calls for all tasks in a JSON file."""
-    configure_logging()
+    configure_cli_logging()
 
     if runs < 1:
         raise ValueError("runs must be >= 1")
@@ -466,7 +468,7 @@ def main(
     tasks_path = Path(tasks)
     videos_path = Path(videos_dir)
     out_path = Path(output_dir)
-    task_list = require_valid_tasks(load_input(tasks_path))
+    task_list = require_valid_tasks(read_tasks(tasks_path))
     prompts = load_prompts([prompt] if prompt else None)
     concurrency = ConcurrencyConfig(
         max_download_workers=max_download_workers,

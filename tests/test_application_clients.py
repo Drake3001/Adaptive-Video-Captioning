@@ -9,8 +9,14 @@ from unittest.mock import AsyncMock, patch
 from video_captioning.config import PipelineConfig
 from video_captioning.inference import ModelConfigError
 from video_captioning.inference import ModelSettings
+from video_captioning.pipeline import Pipeline, TaskOutcome
+from video_captioning.pipeline import pipeline as application
 from video_captioning.schemas import VideoResult, VideoTask
-from video_captioning.workflow import application
+
+
+async def caption_videos(cfg, tasks, *, client_factory=None):
+    async with Pipeline.from_config(cfg, videos_dir=Path("videos"), client_factory=client_factory) as pipeline:
+        return await pipeline.run(tasks)
 
 FORMAL_ON_FIREWORKS = {
     "inference": {
@@ -31,17 +37,13 @@ def _settings_with(**keys: str) -> ModelSettings:
 
 class CaptionClientScopeTests(unittest.TestCase):
     def _caption(self, cfg: PipelineConfig, settings: ModelSettings) -> AsyncMock:
-        run = AsyncMock(return_value=[VideoResult.failure("v1", "stubbed")])
+        run = AsyncMock(return_value=[TaskOutcome(result=VideoResult.failure("v1", "stubbed"))])
         with (
             patch("video_captioning.inference.config.ModelSettings.load", return_value=settings),
-            patch.object(application, "run_workflow_tasks", run),
+            patch.object(application, "run_video_tasks", run),
         ):
             asyncio.run(
-                application.caption_videos(
-                    cfg,
-                    [VideoTask(task_id="v1", video_url="https://example.test/a.mp4")],
-                    videos_dir=Path("videos"),
-                )
+                caption_videos(cfg, [VideoTask(task_id="v1", video_url="https://example.test/a.mp4")])
             )
         return run
 
@@ -65,12 +67,10 @@ class CaptionClientScopeTests(unittest.TestCase):
         with (
             patch("video_captioning.inference.config.ModelSettings.load",
                   return_value=_settings_with(fireworks_api_key="fw-test-key")),
-            patch.object(application, "run_workflow_tasks", run),
+            patch.object(application, "run_video_tasks", run),
         ):
-            results = asyncio.run(application.caption_videos(
-                cfg,
-                [VideoTask(task_id="v1", video_url="https://example.test/a.mp4")],
-                videos_dir=Path("videos"),
+            results = asyncio.run(caption_videos(
+                cfg, [VideoTask(task_id="v1", video_url="https://example.test/a.mp4")]
             ))
 
         run.assert_not_awaited()  # no download, preprocessing or analysis
@@ -120,11 +120,10 @@ class ClientLifecycleTests(unittest.TestCase):
             }
         })
         run = AsyncMock(side_effect=RuntimeError("boom"))
-        with patch.object(application, "run_workflow_tasks", run), self.assertRaises(RuntimeError):
-            asyncio.run(application.caption_videos(
+        with patch.object(application, "run_video_tasks", run), self.assertRaises(RuntimeError):
+            asyncio.run(caption_videos(
                 cfg,
                 [VideoTask(task_id="v1", video_url="https://example.test/a.mp4")],
-                videos_dir=Path("videos"),
                 client_factory=factory,
             ))
 

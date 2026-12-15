@@ -15,14 +15,14 @@ TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
 class ModelClientBenchTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model.VideoProcessor.process")
-    @patch("video_captioning.benchmarks.model.resolve_video_path")
+    @patch("video_captioning.benchmarks.model.VideoStore.fetch")
     def test_process_task_reports_pipeline_stages(
         self,
-        resolve_video_path: Mock,
+        fetch_video: Mock,
         preprocess_video: Mock,
     ) -> None:
         video_path = Path("videos/v1.mp4")
-        resolve_video_path.return_value = video_path
+        fetch_video.return_value = video_path
         preprocess_video.return_value = _preprocess_result(["grid1", "grid2"])
         model_client = _model_client(["first response"])
 
@@ -57,13 +57,13 @@ class ModelClientBenchTests(unittest.TestCase):
         model_client.chat.assert_called_once()
 
     @patch("video_captioning.benchmarks.model.VideoProcessor.process")
-    @patch("video_captioning.benchmarks.model.resolve_video_path")
+    @patch("video_captioning.benchmarks.model.VideoStore.fetch")
     def test_process_task_can_include_full_responses(
         self,
-        resolve_video_path: Mock,
+        fetch_video: Mock,
         preprocess_video: Mock,
     ) -> None:
-        resolve_video_path.return_value = Path("videos/v1.mp4")
+        fetch_video.return_value = Path("videos/v1.mp4")
         preprocess_video.return_value = _preprocess_result(["grid1"])
         model_client = _model_client(["full response"])
 
@@ -85,13 +85,13 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertEqual(result["outputs"][0]["response"], "full response")
 
     @patch("video_captioning.benchmarks.model.VideoProcessor.process")
-    @patch("video_captioning.benchmarks.model.resolve_video_path")
+    @patch("video_captioning.benchmarks.model.VideoStore.fetch")
     def test_process_task_records_failure_when_model_call_fails(
         self,
-        resolve_video_path: Mock,
+        fetch_video: Mock,
         preprocess_video: Mock,
     ) -> None:
-        resolve_video_path.return_value = Path("videos/v1.mp4")
+        fetch_video.return_value = Path("videos/v1.mp4")
         preprocess_video.return_value = _preprocess_result(["grid1", "grid2"])
         model_client = _model_client([ModelRequestError("model failed")])
 
@@ -117,13 +117,13 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertIn("model failed", result["outputs"][0]["error"])
 
     @patch("video_captioning.benchmarks.model.VideoProcessor.process")
-    @patch("video_captioning.benchmarks.model.resolve_video_path")
+    @patch("video_captioning.benchmarks.model.VideoStore.fetch")
     def test_process_task_fails_each_prompt_when_no_grids(
         self,
-        resolve_video_path: Mock,
+        fetch_video: Mock,
         preprocess_video: Mock,
     ) -> None:
-        resolve_video_path.return_value = Path("videos/v1.mp4")
+        fetch_video.return_value = Path("videos/v1.mp4")
         preprocess_video.return_value = _preprocess_result([])
         model_client = _model_client([])
 
@@ -159,16 +159,16 @@ class ModelClientBenchTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model.process_task")
     @patch("video_captioning.benchmarks.model.create_chat_client")
-    @patch("video_captioning.benchmarks.model.load_input")
+    @patch("video_captioning.benchmarks.model.read_tasks")
     def test_main_records_failed_tasks(
         self,
-        load_input: Mock,
+        read_tasks: Mock,
         create_model_client: Mock,
         process_task_mock: Mock,
         write_report: Mock,
         load_prompts: Mock,
     ) -> None:
-        load_input.return_value = [
+        read_tasks.return_value = [
             VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
         ]
         load_prompts.return_value = [TEST_PROMPT]
@@ -188,16 +188,16 @@ class ModelClientBenchTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model.process_task")
     @patch("video_captioning.benchmarks.model.create_chat_client")
-    @patch("video_captioning.benchmarks.model.load_input")
+    @patch("video_captioning.benchmarks.model.read_tasks")
     def test_main_writes_all_tasks_when_one_fails(
         self,
-        load_input: Mock,
+        read_tasks: Mock,
         create_model_client: Mock,
         process_task_mock: Mock,
         write_report: Mock,
         load_prompts: Mock,
     ) -> None:
-        load_input.return_value = [
+        read_tasks.return_value = [
             VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
             VideoTask(task_id="v2", video_url="https://example.test/v2.mp4"),
         ]
@@ -227,16 +227,16 @@ class ModelClientBenchTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model._run_parallel_benchmark")
     @patch("video_captioning.benchmarks.model.load_model_config")
-    @patch("video_captioning.benchmarks.model.load_input")
+    @patch("video_captioning.benchmarks.model.read_tasks")
     def test_main_uses_parallel_path_by_default(
         self,
-        load_input: Mock,
+        read_tasks: Mock,
         create_model_client: Mock,
         run_parallel_bench: Mock,
         write_report: Mock,
         load_prompts: Mock,
     ) -> None:
-        load_input.return_value = [
+        read_tasks.return_value = [
             VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
         ]
         load_prompts.return_value = [TEST_PROMPT]

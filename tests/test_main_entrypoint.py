@@ -1,4 +1,4 @@
-"""Regression tests for the ``main`` entry point (config -> input -> workflow -> output).
+"""Regression tests for the ``main`` entry point (config -> input -> pipeline -> output).
 
 The model client factory, video download and preprocessing worker are
 replaced by test doubles so these tests run offline.
@@ -104,11 +104,11 @@ class MainEntrypointTests(unittest.TestCase):
             ("video_captioning.cli.CONTAINER_INPUT_PATH", missing / "input" / "tasks.json"),
             ("video_captioning.cli.CONTAINER_OUTPUT_PATH", missing / "output" / "results.json"),
             ("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", missing / "config" / "pipeline.yaml"),
-            ("video_captioning.cli.configure_logging", MagicMock()),
-            ("video_captioning.workflow.application.create_async_chat_client", self._make_client),
-            ("video_captioning.workflow.execution.StageWorkers.download", self._fake_download),
-            ("video_captioning.workflow.execution.StageWorkers.preprocess", self._fake_preprocess),
-            ("video_captioning.workflow.execution.ProcessPoolExecutor", MagicMock()),
+            ("video_captioning.cli.configure_cli_logging", MagicMock()),
+            ("video_captioning.pipeline.pipeline.create_async_chat_client", self._make_client),
+            ("video_captioning.storage.videos.VideoStore.fetch", self._fake_fetch()),
+            ("video_captioning.pipeline.execution.StageWorkers.preprocess", self._fake_preprocess),
+            ("video_captioning.pipeline.execution.ProcessPoolExecutor", MagicMock()),
         ):
             patcher = patch(target, value)
             patcher.start()
@@ -124,11 +124,16 @@ class MainEntrypointTests(unittest.TestCase):
         self.clients.append(client)
         return client
 
-    async def _fake_download(self, task, videos_dir, skip_download) -> Path:
-        self.downloads.append((task.task_id, skip_download))
-        if task.task_id in self.fail_task_ids:
-            raise HTTPError(f"{task.video_url}?X-Goog-Signature=SECRET", 403, "Forbidden SECRET", None, None)
-        return videos_dir / f"{task.task_id}.mp4"
+    def _fake_fetch(self):
+        """Replaces ``VideoStore.fetch`` (runs in the download thread, never opens a URL)."""
+
+        def fetch(store, task, cancel=None) -> Path:
+            self.downloads.append((task.task_id, not store.download))
+            if task.task_id in self.fail_task_ids:
+                raise HTTPError(f"{task.video_url}?X-Goog-Signature=SECRET", 403, "Forbidden SECRET", None, None)
+            return store.directory / f"{task.task_id}.mp4"
+
+        return fetch
 
     async def _fake_preprocess(self, task_id, video_path, config) -> PreprocessedVideo:
         self.preprocess_configs.append(config)

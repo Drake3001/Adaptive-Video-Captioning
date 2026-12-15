@@ -22,10 +22,10 @@ from pathlib import Path
 import fire
 import structlog
 
-from video_captioning.io.api import configure_logging, load_input
+from video_captioning.cli_logging import configure_cli_logging
 from video_captioning.schemas import VideoTask, require_valid_tasks
-from video_captioning.workflow.errors import public_error
-from video_captioning.io.download import resolve_video_path
+from video_captioning.pipeline.errors import public_error
+from video_captioning.storage import VideoStore, read_tasks
 
 from video_captioning.preprocessing import (
     PreprocessingConfig,
@@ -124,7 +124,7 @@ def process_task(
     task_id = task.task_id
     t0 = time.perf_counter()
 
-    video_path = resolve_video_path(task, videos_dir, skip_download)
+    video_path = VideoStore(videos_dir, download=not skip_download).fetch(task)
     t1 = time.perf_counter()
 
     config = benchmark_preprocessing_config(
@@ -184,7 +184,7 @@ def main(
     runs: int = 1,
 ) -> None:
     """Benchmark preprocessing for all tasks in a JSON file."""
-    configure_logging()
+    configure_cli_logging()
 
     if runs < 1:
         raise ValueError("runs must be >= 1")
@@ -193,7 +193,7 @@ def main(
     videos_path = Path(videos_dir)
     out_path = Path(output_dir)
 
-    task_list = require_valid_tasks(load_input(tasks_path))
+    task_list = require_valid_tasks(read_tasks(tasks_path))
     params = {
         "tasks": str(tasks_path),
         "videos_dir": str(videos_path),

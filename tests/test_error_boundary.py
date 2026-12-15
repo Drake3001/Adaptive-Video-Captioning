@@ -10,10 +10,10 @@ import httpx
 import openai
 from structlog.testing import capture_logs
 
-from video_captioning.io.download import SOCKET_TIMEOUT_SECONDS, download_video
+from video_captioning.storage.download import SOCKET_TIMEOUT_SECONDS, download_video
 from video_captioning.inference import ModelRequestError, ModelResponseError
 from video_captioning.preprocessing.types import PreprocessingError
-from video_captioning.workflow.errors import public_error, redact
+from video_captioning.pipeline.errors import public_error, redact
 
 SIGNED = "https://storage.example.org/bucket/v.mp4?X-Goog-Signature=SECRETSIG&X-Goog-Credential=abc"
 
@@ -122,7 +122,7 @@ class DownloadLoggingTests(unittest.TestCase):
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmpdir, capture_logs() as logs:
-            with patch("video_captioning.io.download.urlopen", fake_urlopen):
+            with patch("video_captioning.storage.download.urlopen", fake_urlopen):
                 path = download_video(SIGNED, videos_dir=Path(tmpdir), filename="v1.mp4")
             self.assertEqual(path.read_bytes(), b"video-bytes")
 

@@ -1,3 +1,7 @@
+"""Read task lists from JSON."""
+
+from __future__ import annotations
+
 import json
 from pathlib import Path
 
@@ -8,11 +12,12 @@ from video_captioning.schemas import InvalidTask, VideoTask, parse_tasks
 log = structlog.get_logger(__name__)
 
 
-def read_input(file_path: str | Path) -> list[VideoTask | InvalidTask]:
+def read_tasks(file_path: str | Path) -> list[VideoTask | InvalidTask]:
     """Read and validate a JSON list of tasks.
 
-    Invalid records are returned as :class:`InvalidTask` at their position, so one bad
-    record does not abort the batch. A missing file or a non-list document raises.
+    Invalid records (including repeated task ids) are returned as
+    :class:`InvalidTask` at their position, so one bad record does not abort
+    the batch. A missing file or a non-list document raises.
     """
     path = Path(file_path)
     log.info("reading_input", path=str(path))

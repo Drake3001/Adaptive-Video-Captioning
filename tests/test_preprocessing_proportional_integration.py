@@ -1,5 +1,5 @@
 """Proportional sampling wired into preprocessing: configuration, real FFmpeg
-decoding of synthetic clips, bounded memory and the YAML -> workflow path.
+decoding of synthetic clips, bounded memory and the YAML -> pipeline path.
 
 Runs offline: clips are generated with ``cv2.VideoWriter`` and the models are
 fakes; no API keys, network or real inference.
@@ -28,7 +28,7 @@ from video_captioning.preprocessing import (
 )
 from video_captioning.preprocessing.sampling.activity import ActivityScorer
 from video_captioning.schemas import VideoTask
-from video_captioning.workflow.application import caption_videos
+from video_captioning.pipeline import Pipeline
 from tests.test_preprocessing_adaptive_memory import TrackingReader
 
 HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
@@ -371,8 +371,8 @@ class FakeChat:
 
 
 @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe not on PATH")
-class YamlToWorkflowTests(unittest.TestCase):
-    def test_proportional_yaml_runs_the_workflow_with_fake_models(self) -> None:
+class YamlToPipelineTests(unittest.TestCase):
+    def test_proportional_yaml_runs_the_pipeline_with_fake_models(self) -> None:
         for mode in ("frames", "grid"):
             with self.subTest(upload_mode=mode), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
@@ -404,13 +404,15 @@ class YamlToWorkflowTests(unittest.TestCase):
                 def factory(**kwargs) -> FakeChat:
                     return clients.setdefault(kwargs["model"], FakeChat(kwargs["model"]))
 
-                results = asyncio.run(caption_videos(
-                    config,
-                    [VideoTask(task_id="v1", video_url="https://example.test/v1.mp4")],
-                    videos_dir=tmp_path,
-                    skip_download=True,
-                    client_factory=factory,
-                ))
+                async def run(config=config, factory=factory, tmp_path=tmp_path):
+                    async with Pipeline.from_config(
+                        config, videos_dir=tmp_path, download=False, client_factory=factory
+                    ) as pipeline:
+                        return await pipeline.run(
+                            [VideoTask(task_id="v1", video_url="https://example.test/v1.mp4")]
+                        )
+
+                results = asyncio.run(run())
 
                 self.assertEqual(results[0].status, "success", results[0])
                 self.assertEqual(results[0].captions[0].text, "A square crosses a test card.")

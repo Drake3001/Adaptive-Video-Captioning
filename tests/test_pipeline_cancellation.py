@@ -5,14 +5,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from test_async_pipeline import FakeAnalyzer, _preprocessed_payload
+from test_async_pipeline import FakeAnalyzer, _preprocessed_payload, run_pipeline
 
-from video_captioning.config import PipelineConfig
+from video_captioning.config import ConcurrencyConfig, PipelineConfig
+from video_captioning.pipeline import Pipeline
+from video_captioning.pipeline import pipeline as pipeline_module
+from video_captioning.pipeline.execution import StageWorkers, gather_or_cancel
+from video_captioning.pipeline.orchestrator import run_video_task
 from video_captioning.preprocessing import PreprocessingConfig
 from video_captioning.schemas import GenericAnalysis, VideoTask
-from video_captioning.workflow import application
-from video_captioning.workflow.async_pipeline import run_workflow_task, run_workflow_tasks
-from video_captioning.workflow.execution import ConcurrencyConfig, StageWorkers, gather_or_cancel
+from video_captioning.storage import VideoStore
 
 
 class Hanging:
@@ -96,8 +98,8 @@ def _task(task_id: str = "v1", styles=("formal", "sarcastic")) -> VideoTask:
     return VideoTask(task_id=task_id, video_url=f"https://example.test/{task_id}.mp4", styles=list(styles))
 
 
-@patch("video_captioning.workflow.execution.StageWorkers.preprocess")
-@patch("video_captioning.workflow.execution.StageWorkers.download")
+@patch("video_captioning.pipeline.execution.StageWorkers.preprocess")
+@patch("video_captioning.pipeline.execution.StageWorkers.download")
 class WorkflowCancellationTests(unittest.IsolatedAsyncioTestCase):
     async def test_caption_cancellation_propagates_after_siblings_finished(
         self, download: AsyncMock, preprocess: AsyncMock
@@ -107,12 +109,10 @@ class WorkflowCancellationTests(unittest.IsolatedAsyncioTestCase):
         captioner = CancellingCaptioner()
 
         with self.assertRaises(asyncio.CancelledError):
-            await run_workflow_tasks(
+            await run_pipeline(
                 [_task()],
                 analyzer=FakeAnalyzer(),
                 captioner=captioner,
-                videos_dir=Path("videos"),
-                styles_resolver=lambda task: list(task.styles),
                 config=ConcurrencyConfig(max_preprocess_workers=1),
             )
         self.assertTrue(captioner.hanging.finished)
@@ -132,12 +132,10 @@ class WorkflowCancellationTests(unittest.IsolatedAsyncioTestCase):
 
         captioner = CancellingCaptioner()
         with self.assertRaises(asyncio.CancelledError):
-            await run_workflow_tasks(
+            await run_pipeline(
                 [_task("v1", ["formal"]), _task("v2", ["formal"])],
                 analyzer=Analyzer(),
                 captioner=captioner,
-                videos_dir=Path("videos"),
-                styles_resolver=lambda task: list(task.styles),
                 config=ConcurrencyConfig(max_preprocess_workers=1),
             )
         self.assertTrue(hanging.finished)
@@ -158,21 +156,23 @@ class WorkflowCancellationTests(unittest.IsolatedAsyncioTestCase):
                 return "ok"
 
         async with asyncio.timeout(5):
-            result = await run_workflow_task(
+            outcome = await run_video_task(
                 _task(),
                 analyzer=FakeAnalyzer(),
                 captioner=Captioner(),
-                videos_dir=Path("videos"),
                 styles=["formal", "sarcastic"],
-                workers=StageWorkers(asyncio.Semaphore(1), asyncio.Semaphore(1), None),  # type: ignore[arg-type]
+                workers=StageWorkers(
+                    asyncio.Semaphore(1), asyncio.Semaphore(1), None, VideoStore("videos")  # type: ignore[arg-type]
+                ),
                 preprocessing=PreprocessingConfig(),
             )
+        result = outcome.result
         self.assertEqual(result.status, "partial")
         self.assertEqual(result.captions[1].error, "RuntimeError")
 
 
-@patch("video_captioning.workflow.execution.StageWorkers.preprocess")
-@patch("video_captioning.workflow.execution.StageWorkers.download")
+@patch("video_captioning.pipeline.execution.StageWorkers.preprocess")
+@patch("video_captioning.pipeline.execution.StageWorkers.download")
 class ApplicationCancellationTests(unittest.TestCase):
     def test_clients_are_closed_only_after_every_request_finished(
         self, download: AsyncMock, preprocess: AsyncMock
@@ -214,10 +214,12 @@ class ApplicationCancellationTests(unittest.TestCase):
             },
             "execution": {"max_preprocess_workers": 1},
         })
-        with patch.object(application, "VideoAnalyzer", Analyzer), self.assertRaises(asyncio.CancelledError):
-            asyncio.run(application.caption_videos(
-                cfg, [_task()], videos_dir=Path("videos"), client_factory=Client,
-            ))
+        async def run() -> None:
+            async with Pipeline.from_config(cfg, client_factory=Client) as pipeline:
+                await pipeline.run([_task()])
+
+        with patch.object(pipeline_module, "VideoAnalyzer", Analyzer), self.assertRaises(asyncio.CancelledError):
+            asyncio.run(run())
         self.assertTrue(hanging.finished)
         self.assertEqual(closed_while_busy, [0, 0, 0])
 

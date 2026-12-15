@@ -100,16 +100,33 @@ The test suite does not call external model APIs. Use `bench-preprocessing`
 include configured model calls. See the [command reference](SCRIPT_README.md)
 for the sampling method used by each benchmark mode.
 
-## Output
+## Pipeline API
 
-Write a list of dicts to a timestamped JSON file in any directory:
+The `run` command is a thin wrapper around the public pipeline:
 
 ```python
-from video_captioning.io.api import configure_logging, save_output
+import asyncio
 
-configure_logging()
-output_path = save_output(tasks, output_dir="output")
+from video_captioning.config import load_pipeline_config
+from video_captioning.pipeline import Pipeline
+from video_captioning.storage import read_tasks, write_results
+
+
+async def main() -> None:
+    config = load_pipeline_config()  # validating YAML needs no API keys
+    async with Pipeline.from_config(config, videos_dir="videos") as pipeline:
+        results = await pipeline.run(read_tasks("input/tasks.json"))
+    write_results(results, "output/results.json")
+
+
+asyncio.run(main())
 ```
+
+`run_detailed` adds per-task stage timings and the `failed_stage`, and
+`preprocess_detailed` fetches and preprocesses without any model or key. The
+constructor `Pipeline(analyzer, captioner, videos=...)` accepts injected
+fakes. Importing the package configures no logging; see
+[the architecture notes](docs/architecture.md#python-api).
 
 ## Inference API
 
@@ -152,61 +169,3 @@ print(asyncio.run(caption("videos/demo.mp4")))
 `chat(messages, *, temperature, max_tokens, timeout_seconds)` method (the
 `ChatModel` protocol), so tests can pass fakes. `ChatClient` /
 `create_chat_client` are blocking equivalents for scripts.
-
-## Google Drive Upload (OAuth)
-
-Upload JSON files from a local output directory to your personal Google Drive folder. After each successful upload, the local file is deleted to avoid duplicate uploads.
-
-### 1. Enable Google Drive API
-
-1. Open [Google Cloud Console](https://console.cloud.google.com/).
-2. Create or select a project and enable the **Google Drive API**.
-3. Configure the **OAuth consent screen** (External is fine for personal use; add your email as a test user if the app is in Testing mode).
-4. Create an **OAuth client ID** of type **Desktop app**.
-5. Download the JSON and save it as `credentials/oauth-client.json`.
-
-### 2. Configure `credentials/.env`
-
-Copy `credentials/.env.example` to `credentials/.env` and set:
-
-```env
-GOOGLE_DRIVE=https://drive.google.com/drive/folders/YOUR_FOLDER_ID
-GDRIVE_OAUTH_CLIENT_FILE=credentials/oauth-client.json
-GDRIVE_OAUTH_TOKEN_FILE=credentials/token.json
-```
-
-`GOOGLE_DRIVE` accepts either a shared folder URL or a raw folder ID. You can also use `GDRIVE_FOLDER_ID` instead.
-
-### 3. Authorize once
-
-```bash
-uv run upload-drive login
-```
-
-This opens a browser so you can sign in with your Google account and grant Drive access. The token is saved locally to `credentials/token.json`.
-
-### 4. Validate
-
-```bash
-uv run upload-drive check
-```
-
-### 5. Upload outputs
-
-```bash
-uv run upload-drive upload --output_dir output
-uv run upload-drive upload --output_dir output --subfolder_name run_2026_07_09
-```
-
-Or from Python:
-
-```python
-from video_captioning.io.api import configure_logging, save_output, upload_to_drive
-
-configure_logging()
-
-output_path = save_output(tasks, output_dir="output")
-uploaded_ids = upload_to_drive("output", subfolder_name="run_2026_07_08")
-```
-
-If `subfolder_name` is provided, the uploader creates that subfolder under the configured Drive folder when it does not already exist.

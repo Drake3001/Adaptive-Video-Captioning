@@ -30,7 +30,7 @@ class BenchmarkReportTests(unittest.TestCase):
             self.assertNotIn(needle, dumped)
 
     @patch("video_captioning.benchmarks.preprocessing.VideoProcessor.process")
-    @patch("video_captioning.benchmarks.preprocessing.resolve_video_path")
+    @patch("video_captioning.benchmarks.preprocessing.VideoStore.fetch")
     def test_preprocessing_bench_success(self, resolve: Mock, process: Mock) -> None:
         resolve.return_value = Path("videos/v1.mp4")
         process.return_value = _preprocess_result(["grid"])
@@ -45,11 +45,11 @@ class BenchmarkReportTests(unittest.TestCase):
 
     @patch("video_captioning.benchmarks.preprocessing._write_report")
     @patch("video_captioning.benchmarks.preprocessing.process_task")
-    @patch("video_captioning.benchmarks.preprocessing.load_input")
+    @patch("video_captioning.benchmarks.preprocessing.read_tasks")
     def test_preprocessing_bench_failure(
-        self, load_input: Mock, process_task: Mock, write_report: Mock
+        self, read_tasks: Mock, process_task: Mock, write_report: Mock
     ) -> None:
-        load_input.return_value = [_task()]
+        read_tasks.return_value = [_task()]
         process_task.side_effect = PreprocessingError(f"Could not open {SIGNED_URL}")
         write_report.return_value = Path("output/report.json")
 
@@ -60,7 +60,7 @@ class BenchmarkReportTests(unittest.TestCase):
         self.assert_clean(write_report.call_args.args[1], url_in_error=True)
 
     @patch("video_captioning.benchmarks.model.VideoProcessor.process")
-    @patch("video_captioning.benchmarks.model.resolve_video_path")
+    @patch("video_captioning.benchmarks.model.VideoStore.fetch")
     def test_model_bench_sequential_success(self, resolve: Mock, process: Mock) -> None:
         resolve.return_value = Path("videos/v1.mp4")
         process.return_value = _preprocess_result(["grid"])
@@ -77,16 +77,16 @@ class BenchmarkReportTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model.process_task")
     @patch("video_captioning.benchmarks.model.create_chat_client")
-    @patch("video_captioning.benchmarks.model.load_input")
+    @patch("video_captioning.benchmarks.model.read_tasks")
     def test_model_bench_sequential_failure(
         self,
-        load_input: Mock,
+        read_tasks: Mock,
         create_model_client: Mock,
         process_task: Mock,
         write_report: Mock,
         load_prompts: Mock,
     ) -> None:
-        load_input.return_value = [_task()]
+        read_tasks.return_value = [_task()]
         load_prompts.return_value = [TEST_PROMPT]
         create_model_client.return_value = _model_client([])
         process_task.side_effect = ModelRequestError(f"failed for {SIGNED_URL}")

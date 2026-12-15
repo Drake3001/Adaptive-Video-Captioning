@@ -1,6 +1,6 @@
 # Architecture
 
-The workflow generates styled captions from the visual content of a video.
+The pipeline generates styled captions from the visual content of a video.
 It sends selected JPEG images to a vision-language model (VLM), then sends
 the resulting analysis, without the images, to the caption models.
 
@@ -31,11 +31,10 @@ All implementation code is in `src/video_captioning/`.
 
 | Module | Responsibility |
 |--------|----------------|
-| `cli.py`, `__main__.py` | Entry points, local/container path precedence, reading tasks and writing results |
+| `cli.py`, `__main__.py`, `cli_logging.py` | Entry points, local/container path precedence, reading tasks and writing results; console logging for the commands only (importing the package configures no logging) with the `httpx`/`httpcore`/`openai` loggers capped at `WARNING`, also under `OPENAI_LOG=debug` |
 | `schemas/` | Pydantic contracts at the boundaries: `VideoTask`, `VideoMetadata`, per-prompt analysis models, `VideoResult`/`CaptionResult`; depends only on pydantic |
-| `config/` | Typed YAML (`PipelineConfig`: `preprocessing` (the preprocessing package's `PreprocessingConfig`), `inference.analysis/captions` with per-style overrides, `execution`), validation and config-file resolution; no paths, no secrets |
-| `workflow/errors.py` | Converts exceptions into short, redacted `Category: detail` messages for results, reports and logs |
-| `io/` | JSON input and output, video download and local lookup, report viewer and optional Drive upload |
+| `config/` | Typed YAML (`PipelineConfig`: `preprocessing` (the preprocessing package's `PreprocessingConfig`), `inference.analysis/captions` with per-style overrides, `execution` (`ConcurrencyConfig`)), validation and config-file resolution; no paths, no secrets |
+| `storage/` | Local files and downloads: `read_tasks`, `write_results`/`write_json`, `VideoStore` (download into a directory, or look up existing `{task_id}{ext}` files) and the atomic `download_video`; knows nothing about models or pipeline stages |
 | `preprocessing/` | Public API: `PreprocessingConfig` (`reading`, `sampling`, `pruning`, `encoding`), `VideoProcessor(config).process(path)` and the picklable `process_video`; needs no API keys |
 | `preprocessing/readers/` | `OpenCVReader` (seek or sequential decoding) and `FFmpegReader` (streaming pipe, ffprobe metadata; the process is killed and reaped with bounded waiting when a consumer stops early); both scale frames to `reading.max_dim` and are closed deterministically by the samplers |
 | `preprocessing/sampling/` | `UniformSampler` (fixed rate) and `AdaptiveSampler` (visual-change detector, padding, context frames, optional seed; images bounded by `max_frames` via an optional second decoding pass). Scoring and allocation are separate: the streaming scan produces lightweight per-frame marks and `allocation.py` (`GaussianAllocator` behind the `FrameAllocator` contract: chronological unique indices within `max_frames`) chooses indices without images, FFmpeg or OpenCV. `activity.py` scores per-frame activity (P95 EMA motion + Laplacian structure; frames are recognised as active on an absolute scale, their strength comes from a robust P5–P95 normalisation; raw value mixed with centred smoothing). `proportional.py` (`ProportionalAllocator`) splits a finite budget over fixed time windows by `S = 0.7·mean + 0.3·max` activity (largest remainders, window capacity, redistribution), takes each window's strongest frames at least `min_interval_seconds` apart, then places context frames in the largest gaps; static input is covered uniformly. Both are used by `AdaptiveSampler` only with `sampling.allocation.method: proportional` (pass 1 scores every frame and keeps images only while the video fits `max_frames`; pass 2 decodes just the selection); the default `gaussian` allocation does not compute them |
@@ -43,13 +42,40 @@ All implementation code is in `src/video_captioning/`.
 | `inference/` | Public API for model access. `VideoAnalyzer` (grid or frames messages, frames prompt variant, JSON parsing, validation to `VideoAnalysis`) and `Captioner` (style templates, per-style model and temperature); both depend only on the `ChatModel` protocol |
 | `inference/client.py`, `config.py`, `settings.py` | The only `openai` SDK client code (`AsyncChatClient`/`ChatClient`, closable); provider resolution; `ModelSettings` (pydantic-settings, keys as `SecretStr`) from the environment / `credentials/.env` |
 | `inference/messages.py`, `parsing.py`, `prompts/` | OpenAI-style message building; JSON extraction from replies; packaged Markdown prompts (4 analysis prompts, 4 caption styles) loaded independently of the working directory |
-| `workflow/` | Task orchestration, execution limits and per-task fallback against two small protocols (`Analyzer`, `CaptionWriter` in `workflow/contracts.py`); `application.py` creates clients only for the known styles the tasks request, and closes them |
-| `benchmarks/` | Separate preprocessing and preprocessing-plus-VLM commands; independent of the caption workflow's YAML |
+| `pipeline/` | Public `Pipeline` (`pipeline.py`): `from_config` creates clients only for the known styles the tasks request and closes them; the constructor takes injected parts. `orchestrator.py` runs the stages per task against small protocols (`Analyzer`, `CaptionWriter`, `VideoSource`, `PreprocessFn` in `contracts.py`); `execution.py` holds the stage limits and structured cancellation; `metrics.py` the per-task outcomes (`TaskOutcome`, `PreprocessOutcome`, `failed_stage`); `errors.py` turns exceptions into short, redacted `Category: detail` messages for results, reports and logs |
+| `benchmarks/` | Separate preprocessing and preprocessing-plus-VLM commands; independent of the caption pipeline's YAML (to be moved out of the package) |
 
-Dependencies point one way: `cli` → `workflow` → `config`, `io`;
-`workflow` and `config` → `inference`, `preprocessing` → `schemas`.
+Dependencies point one way: `cli` → `pipeline` → `config`, `storage`;
+`pipeline` and `config` → `inference`, `preprocessing` → `schemas`.
 `inference` and `preprocessing` do not import each other, `config`,
-`workflow` or `io`; only `inference/client.py` creates SDK clients.
+`pipeline` or `storage`; only `inference/client.py` creates SDK clients.
+
+## Python API
+
+```python
+from video_captioning.config import load_pipeline_config
+from video_captioning.pipeline import Pipeline
+from video_captioning.storage import read_tasks, write_results
+
+async with Pipeline.from_config(load_pipeline_config(), videos_dir="videos") as pipeline:
+    results = await pipeline.run(read_tasks("input/tasks.json"))
+write_results(results, "output/results.json")
+```
+
+- `run(tasks)` returns one `VideoResult` per entry, in input order.
+  `run_detailed(tasks)` returns `TaskOutcome`s: the result, stage timings and
+  selection counts (`metrics`, present once captioning was reached) and
+  `failed_stage` (`input`, `fetch`, `preprocess`, `analysis` or `captions`)
+  for a failed task.
+- `preprocess_detailed(tasks)` fetches and preprocesses with the same
+  validation, limits, ordering and cleanup, but creates no model client and
+  needs no API key; it returns `PreprocessOutcome`s with metrics only.
+- `Pipeline(analyzer, captioner, videos=..., preprocessing=..., execution=...,
+  preprocess_fn=...)` composes the same pipeline from injected parts, so
+  tests and other applications need no YAML, CLI or keys. `preprocess_fn`
+  runs in a process pool and must be picklable.
+- `aclose()` (or leaving `async with`) refuses new runs, waits for running
+  ones and then closes the clients `from_config` created.
 
 ## Data flow
 
@@ -92,6 +118,12 @@ Dependencies point one way: `cli` → `workflow` → `config`, `io`;
   `max_inference_workers`. Different tasks can be in different stages at
   the same time. One task's caption styles can also run concurrently after
   its VLM analysis is ready. Results are collected in input order.
+  `max_in_flight_tasks` bounds how many tasks are between their fetch and
+  their result; `1` processes the videos one after another.
+- Records are validated before any I/O. The first record with a task id owns
+  it, valid or not; every later record with the same id (case-insensitively)
+  fails in place as `#{index}`, so result ids are unique and no file is
+  downloaded twice.
 - Invalid configuration, unreadable input or failure to initialize the
   shared analysis model client stops the run before per-task processing. A
   caption style whose client cannot be configured (e.g. its provider has no
@@ -110,15 +142,20 @@ Dependencies point one way: `cli` → `workflow` → `config`, `io`;
   HTTP status). The SDK exception is not chained (neither `__cause__` nor
   `__context__`), so tracebacks never show provider response text; logs show
   the endpoint as `scheme://host[:port]` only.
-- Downloads write to a private temporary file next to the target and rename
-  it into place only after a complete read, with a socket timeout per
-  operation and a deadline for the whole transfer. A failed or cancelled
-  download leaves no partial file and keeps an existing one. A cancelled
-  download thread is told to stop and keeps its download slot until it has
-  finished; it re-checks cancellation under a lock right before publishing,
-  so it cannot overwrite a newer download of the same file.
+- Downloads write to a short private temporary file (`.dl-*.part`, independent
+  of the target name's length) next to the target and rename it into place
+  only after a complete read. Reads use `read1`, so a socket timeout bounds
+  each read even from a server that trickles bytes; a deadline bounds the
+  whole transfer and is checked after every read (including end of file) and
+  again right before the rename. A body that does not match its
+  `Content-Length` is rejected. A failed, expired or cancelled download
+  leaves no partial file and keeps an existing one. A cancelled download
+  thread is told to stop and keeps its download slot until it has finished;
+  cancellation and the deadline are re-checked under a lock right before the
+  rename, so it cannot overwrite a newer download of the same file. Once that
+  check has passed the rename completes and the file is returned.
 - The CLI does not write intermediate analyses or images and does not
-  checkpoint in-progress tasks. Drive upload is a separate command.
+  checkpoint in-progress tasks.
 
 This describes the implemented pipeline. The benchmarks record timings and
 responses, not caption-quality scores or comparative performance claims.

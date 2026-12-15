@@ -8,15 +8,23 @@ from video_captioning.benchmarks.model import run_model_benchmark_tasks
 from video_captioning.preprocessing import PreprocessingConfig, UploadMode
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
 from video_captioning.inference.messages import build_frame_grids_messages
-from video_captioning.workflow.async_pipeline import run_workflow_tasks
-from video_captioning.workflow.execution import ConcurrencyConfig
+from video_captioning.config import ConcurrencyConfig
+from video_captioning.pipeline import Pipeline
+from video_captioning.storage import VideoStore
 from video_captioning.schemas import CaptionResult, GenericAnalysis, VideoTask
 
 TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
 
+async def run_pipeline(tasks, *, analyzer, captioner, config=ConcurrencyConfig()):
+    """Run tasks through a ``Pipeline`` composed from injected fakes."""
+    videos = VideoStore("videos", download=False)
+    async with Pipeline(analyzer, captioner, videos=videos, execution=config) as pipeline:
+        return await pipeline.run(tasks)
+
+
 class FakeAnalyzer:
-    """Satisfies the workflow's ``Analyzer`` protocol; records calls and concurrency."""
+    """Satisfies the pipeline's ``Analyzer`` protocol; records calls and concurrency."""
 
     def __init__(self, tracker: "SlotTracker | None" = None) -> None:
         self.videos: list[PreprocessedVideo] = []
@@ -30,7 +38,7 @@ class FakeAnalyzer:
 
 
 class FakeCaptioner:
-    """Satisfies the workflow's ``CaptionWriter`` protocol."""
+    """Satisfies the pipeline's ``CaptionWriter`` protocol."""
 
     def __init__(self, replies: dict[str, list[str]], tracker: "SlotTracker | None" = None) -> None:
         self.replies = {style: list(texts) for style, texts in replies.items()}
@@ -60,9 +68,9 @@ class SlotTracker:
 
 
 class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
-    @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
-    @patch("video_captioning.workflow.execution.StageWorkers.download")
-    async def test_run_workflow_tasks_preserves_task_order(
+    @patch("video_captioning.pipeline.execution.StageWorkers.preprocess")
+    @patch("video_captioning.pipeline.execution.StageWorkers.download")
+    async def test_pipeline_preserves_task_order(
         self,
         download_video: AsyncMock,
         preprocess_video: AsyncMock,
@@ -83,13 +91,11 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             VideoTask(task_id="v2", video_url="https://example.test/v2.mp4", styles=["formal"]),
         ]
 
-        with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
-            results = await run_workflow_tasks(
+        with patch("video_captioning.pipeline.execution.ProcessPoolExecutor", return_value=MagicMock()):
+            results = await run_pipeline(
                 tasks,
                 analyzer=analyzer,
                 captioner=captioner,
-                videos_dir=Path("videos"),
-                styles_resolver=lambda task: task.styles,
                 config=ConcurrencyConfig(max_preprocess_workers=1),
             )
 
@@ -117,7 +123,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             VideoTask(task_id="v2", video_url="https://example.test/v2.mp4"),
         ]
 
-        with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
+        with patch("video_captioning.pipeline.execution.ProcessPoolExecutor", return_value=MagicMock()):
             results = await run_model_benchmark_tasks(
                 tasks,
                 model_client=model_client,
@@ -131,8 +137,8 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(run_bench_task.await_count, 2)
 
-    @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
-    @patch("video_captioning.workflow.execution.StageWorkers.download")
+    @patch("video_captioning.pipeline.execution.StageWorkers.preprocess")
+    @patch("video_captioning.pipeline.execution.StageWorkers.download")
     async def test_model_benchmark_passes_grid_metadata_and_keeps_report_shape(
         self, download_video: AsyncMock, preprocess_video: AsyncMock
     ) -> None:
@@ -143,7 +149,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         client.chat = AsyncMock(return_value='{"summary":"ok"}')
         task = VideoTask(task_id="v1", video_url="https://example.test/v1.mp4")
         preprocessing = PreprocessingConfig.model_validate({"sampling": {"method": "uniform"}})
-        with patch("video_captioning.workflow.execution.ProcessPoolExecutor"):
+        with patch("video_captioning.pipeline.execution.ProcessPoolExecutor"):
             (report,) = await run_model_benchmark_tasks(
                 [task],
                 model_client=client,
@@ -195,16 +201,14 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         with (
-            patch("video_captioning.workflow.execution.StageWorkers.download", side_effect=fake_download),
-            patch("video_captioning.workflow.execution.StageWorkers.preprocess", side_effect=fake_preprocess),
-            patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()),
+            patch("video_captioning.pipeline.execution.StageWorkers.download", side_effect=fake_download),
+            patch("video_captioning.pipeline.execution.StageWorkers.preprocess", side_effect=fake_preprocess),
+            patch("video_captioning.pipeline.execution.ProcessPoolExecutor", return_value=MagicMock()),
         ):
-            await run_workflow_tasks(
+            await run_pipeline(
                 tasks,
                 analyzer=analyzer,
                 captioner=captioner,
-                videos_dir=Path("videos"),
-                styles_resolver=lambda task: task.styles,
                 config=ConcurrencyConfig(max_preprocess_workers=2, max_inference_workers=2),
             )
 
@@ -220,8 +224,8 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(analyzer.videos), 2)
         self.assertEqual(len(captioner.calls), 2)
 
-    @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
-    @patch("video_captioning.workflow.execution.StageWorkers.download")
+    @patch("video_captioning.pipeline.execution.StageWorkers.preprocess")
+    @patch("video_captioning.pipeline.execution.StageWorkers.download")
     async def test_model_calls_respect_the_inference_limit_and_unknown_styles_fail_alone(
         self,
         download_video: AsyncMock,
@@ -238,13 +242,11 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             for i in range(3)
         ]
 
-        with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
-            results = await run_workflow_tasks(
+        with patch("video_captioning.pipeline.execution.ProcessPoolExecutor", return_value=MagicMock()):
+            results = await run_pipeline(
                 tasks,
                 analyzer=analyzer,
                 captioner=captioner,
-                videos_dir=Path("videos"),
-                styles_resolver=lambda task: task.styles,
                 config=ConcurrencyConfig(max_preprocess_workers=1, max_inference_workers=2),
             )
 

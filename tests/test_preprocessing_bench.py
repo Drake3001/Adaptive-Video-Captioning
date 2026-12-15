@@ -32,14 +32,14 @@ class PreprocessingBenchB64Tests(unittest.TestCase):
 class PreprocessingBenchFailureTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.preprocessing._write_report")
     @patch("video_captioning.benchmarks.preprocessing.process_task")
-    @patch("video_captioning.benchmarks.preprocessing.load_input")
+    @patch("video_captioning.benchmarks.preprocessing.read_tasks")
     def test_main_writes_all_tasks_when_one_fails(
         self,
-        load_input: Mock,
+        read_tasks: Mock,
         process_task_mock: Mock,
         write_report: Mock,
     ) -> None:
-        load_input.return_value = [
+        read_tasks.return_value = [
             VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
             VideoTask(task_id="v2", video_url="https://example.test/v2.mp4"),
         ]

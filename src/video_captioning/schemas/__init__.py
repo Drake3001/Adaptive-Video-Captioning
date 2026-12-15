@@ -19,7 +19,13 @@ from video_captioning.schemas.result import (
     dump_results,
     status_for,
 )
-from video_captioning.schemas.task import InvalidTask, VideoTask, parse_tasks, require_valid_tasks
+from video_captioning.schemas.task import (
+    InvalidTask,
+    VideoTask,
+    parse_tasks,
+    reject_duplicate_ids,
+    require_valid_tasks,
+)
 from video_captioning.schemas.video import VideoMetadata
 
 __all__ = [
@@ -40,6 +46,7 @@ __all__ = [
     "VideoTask",
     "dump_results",
     "parse_tasks",
+    "reject_duplicate_ids",
     "require_valid_tasks",
     "status_for",
     "validate_analysis",

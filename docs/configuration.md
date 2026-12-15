@@ -174,6 +174,12 @@ inference:
 | `max_download_workers` | `2` | ≥ 1 | Simultaneous video resolutions |
 | `max_preprocess_workers` | `null` | ≥ 1 or `null` | Process count; `null` uses min(task count, CPU count) |
 | `max_inference_workers` | `3` | ≥ 1 | Shared limit on concurrent VLM and caption requests |
+| `max_in_flight_tasks` | `null` | ≥ 1 or `null` | Tasks between the start of their fetch and their result; `1` processes videos strictly one after another, `null` adds no bound |
+
+The stage limits apply to each stage separately, so even with all of them at
+`1` one task's download overlaps another task's preprocessing or model calls;
+only `max_in_flight_tasks: 1` makes a run fully sequential. It applies to
+captioning and to model-free preprocessing runs alike.
 
 ## Environment and secrets
 

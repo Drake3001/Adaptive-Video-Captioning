@@ -31,7 +31,7 @@ from video_captioning.inference import (
     list_prompt_names,
 )
 from video_captioning.preprocessing.config import PreprocessingConfig
-from video_captioning.workflow.execution import ConcurrencyConfig
+from video_captioning.config.execution import ConcurrencyConfig
 
 CONTAINER_CONFIG_PATH = Path("/config/pipeline.yaml")
 DEFAULT_CONFIG_PATH = Path("config/pipeline.yaml")

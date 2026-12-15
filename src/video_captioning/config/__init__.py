@@ -20,7 +20,7 @@ from video_captioning.preprocessing.config import (
     ReadingConfig,
     SamplingConfig,
 )
-from video_captioning.workflow.execution import ConcurrencyConfig
+from video_captioning.config.execution import ConcurrencyConfig
 
 __all__ = [
     "CONTAINER_CONFIG_PATH",

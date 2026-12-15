@@ -19,6 +19,7 @@ from video_captioning.inference import (
 )
 from video_captioning.preprocessing.types import PreprocessingError
 from video_captioning.schemas import AnalysisValidationError
+from video_captioning.storage import DownloadError
 
 MAX_MESSAGE_LENGTH = 300
 
@@ -77,6 +78,8 @@ def _model_request_reason(error: ModelRequestError) -> str:
 
 def public_error(error: BaseException) -> str:
     """A concise ``Category: detail`` description without sensitive content."""
+    if isinstance(error, DownloadError):
+        return f"DownloadError: {redact(str(error)) or type(error).__name__}"
     if isinstance(error, HTTPError):
         return f"DownloadError: HTTP {error.code}"
     if isinstance(error, (TimeoutError, socket.timeout)):

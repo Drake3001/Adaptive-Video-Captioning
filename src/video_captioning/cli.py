@@ -1,4 +1,4 @@
-"""Command-line entry point for the video caption workflow."""
+"""Command-line entry point for the caption pipeline."""
 
 import asyncio
 from pathlib import Path
@@ -6,11 +6,10 @@ from pathlib import Path
 import fire
 import structlog
 
+from video_captioning.cli_logging import configure_cli_logging
 from video_captioning.config import load_pipeline_config
-from video_captioning.io.api import configure_logging, load_input
-from video_captioning.io.output import write_json
-from video_captioning.schemas import dump_results
-from video_captioning.workflow.application import caption_videos
+from video_captioning.pipeline import Pipeline
+from video_captioning.storage import read_tasks, write_results
 
 log = structlog.get_logger(__name__)
 
@@ -60,25 +59,28 @@ def main(
 
     Default paths are relative to the project root; explicit paths to the current directory.
     """
-    configure_logging()
+    configure_cli_logging()
     project_root = _project_root()
     cfg = load_pipeline_config(Path(config) if config is not None else None, project_root=project_root)
     tasks_path = Path(tasks) if tasks is not None else _default_tasks_path(project_root)
     output_path = Path(output) if output is not None else _default_output_path(project_root)
     videos_path = Path(videos_dir) if videos_dir is not None else project_root / DEFAULT_VIDEOS_DIR
 
-    entries = load_input(tasks_path)
-    results = asyncio.run(
-        caption_videos(cfg, entries, videos_dir=videos_path, skip_download=skip_download)
-    )
-    write_json(dump_results(results), output_path)
+    entries = read_tasks(tasks_path)
+    results = asyncio.run(_run(cfg, entries, videos_path, download=not skip_download))
+    write_results(results, output_path)
     log.info(
-        "workflow_complete",
+        "pipeline_complete",
         task_count=len(results),
         failed=sum(result.status == "failed" for result in results),
         partial=sum(result.status == "partial" for result in results),
         output_path=str(output_path),
     )
+
+
+async def _run(cfg, entries, videos_dir: Path, *, download: bool):
+    async with Pipeline.from_config(cfg, videos_dir=videos_dir, download=download) as pipeline:
+        return await pipeline.run(entries)
 
 
 def cli() -> None:

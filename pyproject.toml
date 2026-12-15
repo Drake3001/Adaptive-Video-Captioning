@@ -6,9 +6,6 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "fire>=0.7.0",
-    "google-api-python-client>=2.0.0",
-    "google-auth>=2.0.0",
-    "google-auth-oauthlib>=1.0.0",
     "openai>=2.45.0",
     "python-dotenv>=1.0.0",
     "structlog>=24.0.0",
@@ -36,8 +33,7 @@ namespaces = false
 
 [project.scripts]
 run = "video_captioning.cli:cli"
-upload-drive = "video_captioning.io.upload_cli:cli"
-show-output = "video_captioning.io.show_output:cli"
+show-output = "video_captioning.benchmarks.show_output:cli"
 bench-preprocessing = "video_captioning.benchmarks.preprocessing:cli"
 bench-model = "video_captioning.benchmarks.model:cli"
 bench = "video_captioning.benchmarks.preprocessing:cli"

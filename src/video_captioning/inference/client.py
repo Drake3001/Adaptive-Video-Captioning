@@ -2,20 +2,26 @@
 
 ``ChatModel`` is the contract the analyzer and captioner depend on, so tests and
 other backends can pass any object with a matching ``chat`` coroutine.
+
+The SDK is imported only when a client is created: importing it applies
+``OPENAI_LOG`` to the ``openai``/``httpx`` loggers (and may configure the root
+logger), which must not happen merely because this package was imported.
 """
 
 from __future__ import annotations
 
-from typing import Any, Protocol, Self
+from typing import TYPE_CHECKING, Any, Protocol, Self
 from urllib.parse import urlsplit
 
 import structlog
-from openai import AsyncOpenAI, OpenAI, OpenAIError
 
 from video_captioning.inference.config import ModelConfig, load_model_config
 from video_captioning.inference.errors import ModelRequestError, ModelResponseError
 from video_captioning.inference.params import check_generation_params
 from video_captioning.inference.settings import ModelSettings
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI, OpenAI
 
 log = structlog.get_logger(__name__)
 
@@ -53,7 +59,11 @@ def safe_endpoint(base_url: str) -> str:
 
 class _ClientBase:
     def __init__(self, config: ModelConfig) -> None:
+        import openai
+
         self.config = config
+        self._sdk = openai
+        self._sdk_error: type[Exception] = openai.OpenAIError
 
     def _request(
         self,
@@ -93,7 +103,7 @@ class AsyncChatClient(_ClientBase):
 
     def __init__(self, config: ModelConfig, *, sdk_client: AsyncOpenAI | None = None) -> None:
         super().__init__(config)
-        self._client = sdk_client or AsyncOpenAI(
+        self._client = sdk_client or self._sdk.AsyncOpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
             timeout=config.timeout_seconds,
@@ -113,7 +123,7 @@ class AsyncChatClient(_ClientBase):
             response = await self._client.with_options(timeout=timeout).chat.completions.create(
                 **params
             )
-        except OpenAIError as error:
+        except self._sdk_error as error:
             failure = ModelRequestError.from_sdk_error(error)
         else:
             return self._completed(response)
@@ -135,7 +145,7 @@ class ChatClient(_ClientBase):
 
     def __init__(self, config: ModelConfig, *, sdk_client: OpenAI | None = None) -> None:
         super().__init__(config)
-        self._client = sdk_client or OpenAI(
+        self._client = sdk_client or self._sdk.OpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
             timeout=config.timeout_seconds,
@@ -153,7 +163,7 @@ class ChatClient(_ClientBase):
         params, timeout = self._request(messages, temperature, max_tokens, timeout_seconds)
         try:
             response = self._client.with_options(timeout=timeout).chat.completions.create(**params)
-        except OpenAIError as error:
+        except self._sdk_error as error:
             failure = ModelRequestError.from_sdk_error(error)
         else:
             return self._completed(response)

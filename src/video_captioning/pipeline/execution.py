@@ -10,10 +10,15 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+import structlog
+
 from video_captioning.config import ConcurrencyConfig
 from video_captioning.pipeline.contracts import PreprocessFn, VideoSource
 from video_captioning.preprocessing import PreprocessedVideo, PreprocessingConfig, process_video
 from video_captioning.schemas import VideoTask
+
+
+log = structlog.get_logger(__name__)
 
 
 @dataclass
@@ -32,7 +37,8 @@ class StageWorkers:
         A thread cannot be interrupted, so on cancellation the fetch is told to
         stop (``cancel`` is set; the storage layer checks it between reads and
         before publishing) and the slot is kept until the thread has really
-        finished; then ``CancelledError`` propagates.
+        finished; a path it still returned is released. Then
+        ``CancelledError`` propagates.
         """
         async with self.download_slots:
             cancel = threading.Event()
@@ -41,33 +47,61 @@ class StageWorkers:
                 return await asyncio.shield(worker)
             except asyncio.CancelledError:
                 cancel.set()
-                await _wait_for_thread(worker)
+                try:
+                    await wait_until_done(worker)
+                finally:
+                    if not worker.cancelled() and worker.exception() is None:
+                        self.release(worker.result())
                 raise
 
     async def preprocess(
         self, task_id: str, video_path: Path, config: PreprocessingConfig
     ) -> PreprocessedVideo:
-        """Run the CPU-bound preprocessing in the process pool."""
-        return await asyncio.get_running_loop().run_in_executor(
-            self.process_pool, partial(self.preprocess_fn, video_path, config, task_id=task_id)
-        )
+        """Run the CPU-bound preprocessing in the process pool.
 
-
-async def _wait_for_thread(worker: asyncio.Future) -> None:
-    """Wait until ``worker`` has finished, deferring further cancellations of
-    the caller; its outcome is discarded (the caller is being cancelled)."""
-    deferred: asyncio.CancelledError | None = None
-    while not worker.done():
+        A job that already runs cannot be stopped, so on cancellation it is
+        awaited (a queued one is withdrawn) before ``CancelledError``
+        propagates: the caller may release the video file only afterwards.
+        """
+        job = self.process_pool.submit(partial(self.preprocess_fn, video_path, config, task_id=task_id))
+        result = asyncio.wrap_future(job)
         try:
-            await asyncio.shield(worker)
+            return await asyncio.shield(result)
+        except asyncio.CancelledError:
+            if not result.done():
+                job.cancel()
+                await wait_until_done(result)
+            raise
+
+    def release(self, video_path: Path) -> None:
+        """Hand a fetched path back to the source (e.g. remove a private copy)."""
+        release = getattr(self.videos, "release", None)
+        if release is None:
+            return
+        try:
+            release(video_path)
+        except OSError as error:
+            log.warning("video_release_failed", error=type(error).__name__)
+
+
+async def wait_until_done(future: asyncio.Future) -> None:
+    """Wait until ``future`` has finished, even if the caller is cancelled
+    (any number of times) meanwhile; then re-raise that cancellation.
+
+    The outcome of ``future`` is marked as retrieved but not raised: callers
+    read it themselves when they need it.
+    """
+    deferred: asyncio.CancelledError | None = None
+    while not future.done():
+        try:
+            await asyncio.shield(future)
         except asyncio.CancelledError as error:
-            if worker.done():
-                break
-            deferred = error
+            if not future.done():
+                deferred = error
         except Exception:
-            break
-    if not worker.cancelled():
-        worker.exception()  # mark as retrieved
+            pass
+    if not future.cancelled():
+        future.exception()  # mark as retrieved
     if deferred is not None:
         raise deferred
 
@@ -147,7 +181,8 @@ async def run_ordered_tasks[Result](
     of ``run_one`` run at once (in input order). An ordinary exception of one
     task becomes its result through ``on_error`` (re-raised without it);
     cancellation is never converted. The process pool is shut down only after
-    every task has finished.
+    every task has finished, in a thread so the event loop keeps running, and
+    the call returns (or propagates a cancellation) only once it is shut down.
     """
     if not tasks:
         return []
@@ -155,7 +190,8 @@ async def run_ordered_tasks[Result](
     download_slots = asyncio.Semaphore(config.max_download_workers)
     inference_slots = asyncio.Semaphore(config.max_inference_workers)
     task_slots = asyncio.Semaphore(config.max_in_flight_tasks or len(tasks))
-    with ProcessPoolExecutor(max_workers=config.preprocess_workers(len(tasks))) as pool:
+    pool = ProcessPoolExecutor(max_workers=config.preprocess_workers(len(tasks)))
+    try:
         workers = StageWorkers(download_slots, inference_slots, pool, videos, preprocess_fn)
 
         async def run_with_fallback(task: VideoTask) -> Result:
@@ -168,3 +204,6 @@ async def run_ordered_tasks[Result](
                 return on_error(task, error)
 
         return await gather_or_cancel(run_with_fallback(task) for task in tasks)
+    finally:
+        shutdown = asyncio.ensure_future(asyncio.to_thread(pool.shutdown, wait=True))
+        await wait_until_done(shutdown)

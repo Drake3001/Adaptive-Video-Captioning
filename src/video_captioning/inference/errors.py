@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Literal
 
-import openai
-
 FailureKind = Literal["status", "timeout", "connection", "other"]
 
 
@@ -44,6 +42,8 @@ class ModelRequestError(RuntimeError):
         Raise it outside the ``except`` block (or ``from None``) so the SDK
         exception is not chained.
         """
+        import openai  # only once an SDK error exists, i.e. the SDK is in use
+
         kind: FailureKind
         status_code: int | None = None
         if isinstance(error, openai.APIStatusError):

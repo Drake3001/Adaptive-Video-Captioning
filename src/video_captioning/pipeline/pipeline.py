@@ -31,6 +31,7 @@ from video_captioning.inference import (
 )
 from video_captioning.pipeline.contracts import Analyzer, CaptionWriter, PreprocessFn, VideoSource
 from video_captioning.pipeline.errors import public_error
+from video_captioning.pipeline.execution import wait_until_done
 from video_captioning.pipeline.metrics import PreprocessOutcome, TaskOutcome
 from video_captioning.pipeline.orchestrator import (
     preprocess_video_tasks,
@@ -182,13 +183,22 @@ class Pipeline:
         self.videos = videos
         self.preprocessing = preprocessing
         self.execution = execution
-        self.default_styles = list(default_styles or list_caption_styles())
+        if isinstance(default_styles, (str, bytes)):
+            raise TypeError("default_styles must be a sequence of style names")
+        styles = list_caption_styles() if default_styles is None else default_styles
+        if not styles or any(not isinstance(s, str) or not s.strip() for s in styles):
+            raise ValueError("default_styles must contain non-empty style names")
+        self.default_styles = [s.strip() for s in styles]
+        if len(set(self.default_styles)) != len(self.default_styles):
+            raise ValueError("default_styles must not contain duplicates")
         self._preprocess_fn = preprocess_fn
         self._resources = resources
         self._active_runs = 0
         self._idle = asyncio.Event()
         self._idle.set()
+        self._run_lock = asyncio.Lock()
         self._closed = False
+        self._closing: asyncio.Future[None] | None = None
 
     @classmethod
     def from_config(
@@ -236,8 +246,20 @@ class Pipeline:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Refuse new runs, wait for the running ones, then close owned clients."""
+        """Refuse new runs, wait for every started one, then close owned clients once.
+
+        All calls share one closing task. A cancelled caller still waits for it
+        to finish (also when cancelled repeatedly, e.g. in ``__aexit__``) and
+        then re-raises its cancellation; every caller, also a later one, sees
+        the same outcome, including an error from closing a client.
+        """
         self._closed = True
+        if self._closing is None:
+            self._closing = asyncio.ensure_future(self._close())
+        await wait_until_done(self._closing)
+        self._closing.result()
+
+    async def _close(self) -> None:
         await self._idle.wait()
         await self._resources.aclose()
 
@@ -306,13 +328,19 @@ class Pipeline:
 
     @asynccontextmanager
     async def _running(self) -> AsyncIterator[None]:
-        """Track a run so :meth:`aclose` waits for it; refuse runs once closing."""
+        """Track a run so :meth:`aclose` waits for it; refuse runs once closing.
+
+        Runs of one pipeline execute one after another (tasks within a run stay
+        concurrent): the stage limits then hold per instance, and two runs
+        cannot work on files of the same task id at the same time.
+        """
         if self._closed:
             raise RuntimeError("Pipeline is closed")
         self._active_runs += 1
         self._idle.clear()
         try:
-            yield
+            async with self._run_lock:
+                yield
         finally:
             self._active_runs -= 1
             if self._active_runs == 0:

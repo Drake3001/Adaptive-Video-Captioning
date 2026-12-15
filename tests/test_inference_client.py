@@ -104,7 +104,7 @@ class ModelSettingsTests(unittest.TestCase):
 
 
 class ChatClientTests(unittest.TestCase):
-    @patch("video_captioning.inference.client.OpenAI")
+    @patch("openai.OpenAI")
     def test_openrouter_chat_request(self, openai_class: Mock) -> None:
         sdk_client = openai_class.return_value
         sdk_client.with_options.return_value = sdk_client
@@ -129,7 +129,7 @@ class ChatClientTests(unittest.TestCase):
             stream=False,
         )
 
-    @patch("video_captioning.inference.client.OpenAI")
+    @patch("openai.OpenAI")
     def test_per_call_overrides_and_fireworks_defaults(self, openai_class: Mock) -> None:
         sdk_client = openai_class.return_value
         sdk_client.with_options.return_value = sdk_client
@@ -174,7 +174,7 @@ class ChatClientTests(unittest.TestCase):
 
 
 class AsyncChatClientTests(unittest.IsolatedAsyncioTestCase):
-    @patch("video_captioning.inference.client.AsyncOpenAI")
+    @patch("openai.AsyncOpenAI")
     async def test_async_chat_request_and_close(self, async_openai_class: Mock) -> None:
         sdk_client = async_openai_class.return_value
         sdk_client.with_options.return_value = sdk_client

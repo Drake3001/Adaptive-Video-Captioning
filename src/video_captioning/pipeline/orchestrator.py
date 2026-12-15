@@ -108,7 +108,13 @@ async def _fetch_and_preprocess(
     t0 = time.perf_counter()
     video_path = await _in_stage("fetch", workers.download(task))
     t1 = time.perf_counter()
-    video = await _in_stage("preprocess", workers.preprocess(task.task_id, video_path, preprocessing))
+    try:
+        video = await _in_stage(
+            "preprocess", workers.preprocess(task.task_id, video_path, preprocessing)
+        )
+    finally:
+        # Only after the preprocessing job has ended, also on cancellation.
+        workers.release(video_path)
     t2 = time.perf_counter()
     return _Prepared(video, t0, t1 - t0, t2 - t1)
 

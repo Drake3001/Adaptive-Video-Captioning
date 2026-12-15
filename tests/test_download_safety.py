@@ -244,9 +244,14 @@ class DownloadIntegrityTests(unittest.TestCase):
 
     def test_longest_task_id_downloads_through_the_video_store(self) -> None:
         task = VideoTask(task_id="t" * 128, video_url=URL)
+        store = VideoStore(self.dir)
         with patch.object(download_module, "urlopen", lambda url, timeout: Response(b"ok")):
-            path = VideoStore(self.dir).fetch(task)
-        self.assertEqual(path, self.dir / ("t" * 128 + ".mp4"))
+            path = store.fetch(task)
+        self.assertEqual((self.dir / ("t" * 128 + ".mp4")).read_bytes(), b"ok")
+        self.assertEqual(path.read_bytes(), b"ok")
+        self.assertTrue(path.name.startswith(".read-"))
+        store.release(path)
+        self.assertFalse(path.exists())
         self.assertEqual(_parts(self.dir), [])
 
 

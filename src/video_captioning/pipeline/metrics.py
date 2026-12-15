@@ -23,7 +23,10 @@ class PreprocessMetrics(BaseModel):
     fetch_s: float = Field(ge=0)
     preprocess_s: float = Field(ge=0)
     total_s: float = Field(ge=0, description="From the start of the fetch to the end of the last stage")
-    video: VideoMetadata
+    video: VideoMetadata = Field(
+        description="Metadata of the video as read; with VideoStore its path is the private "
+        "read snapshot, removed once the task's preprocessing has ended"
+    )
     upload_mode: str
     sampled_count: int = Field(ge=0)
     post_pruned_count: int = Field(ge=0)

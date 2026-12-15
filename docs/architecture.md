@@ -74,8 +74,17 @@ write_results(results, "output/results.json")
   preprocess_fn=...)` composes the same pipeline from injected parts, so
   tests and other applications need no YAML, CLI or keys. `preprocess_fn`
   runs in a process pool and must be picklable.
-- `aclose()` (or leaving `async with`) refuses new runs, waits for running
-  ones and then closes the clients `from_config` created.
+- Runs of one pipeline (`run`, `run_detailed`, `preprocess_detailed`)
+  execute one after another; the tasks within a run stay concurrent. The
+  `execution` limits therefore hold per pipeline instance.
+- `aclose()` (or leaving `async with`) refuses new runs, waits for every
+  started one and then closes the clients `from_config` created, once. All
+  calls share one closing task: a cancelled caller (also cancelled
+  repeatedly, e.g. in `__aexit__`) waits for it before re-raising its
+  cancellation, and later calls wait for it too and see its error, if any.
+- Importing the package imports neither the `openai` SDK nor `httpx` and
+  changes no logging settings; the SDK is imported when a model client is
+  created (it then applies `OPENAI_LOG`). The CLI caps those loggers.
 
 ## Data flow
 
@@ -166,16 +175,36 @@ write_results(results, "output/results.json")
   the endpoint as `scheme://host[:port]` only.
 - Downloads write to a short private temporary file (`.dl-*.part`, independent
   of the target name's length) next to the target and rename it into place
-  only after a complete read. Reads use `read1`, so a socket timeout bounds
-  each read even from a server that trickles bytes; a deadline bounds the
-  whole transfer and is checked after every read (including end of file) and
-  again right before the rename. A body that does not match its
+  only after a complete read. The socket timeout limits inactivity: reads use
+  `read1`, so one body read does not wait for a whole buffer, but HTTP headers
+  and chunk trailers may still need several socket reads before control
+  returns. The deadline is checked between reads, after end of file and
+  right before the rename; an expired download is discarded and never
+  published, but the deadline cannot interrupt a blocking HTTP operation and
+  does not guarantee when the call returns. A body that does not match its
   `Content-Length` is rejected. A failed, expired or cancelled download
   leaves no partial file and keeps an existing one. A cancelled download
   thread is told to stop and keeps its download slot until it has finished;
   cancellation and the deadline are re-checked under a lock right before the
   rename, so it cannot overwrite a newer download of the same file. Once that
   check has passed the rename completes and the file is returned.
+- Videos are read from private snapshots. `VideoStore` publishes every video
+  as `{task_id}{ext}` and keeps it, but hands the pipeline a hidden
+  `.read-<random>{ext}` snapshot (a hard link, or a copy where links are not
+  supported) taken atomically with the publication, or at fetch time for an
+  existing local file. Another pipeline or process that downloads the same
+  task id into the same directory replaces only the published file, never a
+  snapshot being read; both passes of the adaptive sampler read the same
+  bytes. The snapshot is removed after its preprocessing job has ended, also
+  on failure or cancellation. Across processes this relies only on the
+  filesystem's atomic rename and hard links (or copies); a process that
+  crashes may leave `.read-*` files behind, which can be deleted. Directories
+  on network filesystems without atomic rename are not supported.
+- Preprocessing runs in a process pool. A job that has started cannot be
+  stopped: on cancellation it is awaited (a queued job is withdrawn) before
+  its snapshot is released, and the pool is shut down in a thread, so the
+  event loop keeps running; the run returns or propagates the cancellation
+  only after the pool has shut down, also when cancelled repeatedly.
 - The CLI does not write intermediate analyses or images and does not
   checkpoint in-progress tasks.
 

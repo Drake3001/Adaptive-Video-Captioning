@@ -83,11 +83,23 @@ class AllocationError(ValueError):
     """An allocator broke the allocation contract."""
 
 
+def _is_index(value: object) -> bool:
+    """A Python or NumPy integer; ``bool`` and floats (even ``1.0``) are not indices."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+
+
 def check_allocation(
     indices: Sequence[int], budget: AllocationBudget, available: Collection[int]
 ) -> list[int]:
-    """Return ``indices`` as a list if they satisfy the contract, else raise."""
-    result = list(indices)
+    """Return ``indices`` as a list of ``int`` if they satisfy the contract, else raise.
+
+    Every index must be an integer (not ``bool`` or ``float``, which would
+    otherwise compare equal to an integer candidate).
+    """
+    values = list(indices)
+    if not all(_is_index(value) for value in values):
+        raise AllocationError("allocated indices must be integers")
+    result = [int(value) for value in values]
     if any(b <= a for a, b in zip(result, result[1:])):
         raise AllocationError("allocated indices must be strictly increasing")
     if budget.max_frames is not None and len(result) > budget.max_frames:
@@ -111,6 +123,23 @@ class GaussianCandidates:
     important: Sequence[FrameMark]
     background: Sequence[FrameMark]
     duration_sec: float
+
+    def __post_init__(self) -> None:
+        """Each list names a frame at most once, with an integer index; a frame in
+        both lists (a background draw later pulled into a change's padding) must
+        carry the same mark in both, so it is one frame, not two."""
+        important: dict[int, FrameMark] = {}
+        for group, target in ((self.important, important), (self.background, {})):
+            for mark in group:
+                if not _is_index(mark.index):
+                    raise ValueError("candidate indices must be integers")
+                if mark.index in target:
+                    raise ValueError(f"frame {mark.index} is listed twice in one candidate group")
+                target[mark.index] = mark
+        for mark in self.background:
+            other = important.get(mark.index)
+            if other is not None and other != mark:
+                raise ValueError(f"frame {mark.index} has different marks in the two groups")
 
 
 class GaussianAllocator:

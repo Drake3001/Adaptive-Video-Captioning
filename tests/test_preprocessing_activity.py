@@ -169,6 +169,118 @@ class TimelineTests(unittest.TestCase):
             activity_timeline(np.array([0.0, np.nan]), np.zeros(2), 30.0, config)
 
 
+def _activity(motion, structure=None, fps: float = 30.0, **config) -> np.ndarray:
+    motion = np.asarray(motion, dtype=np.float64)
+    structure = np.zeros_like(motion) if structure is None else np.asarray(structure, dtype=np.float64)
+    return activity_timeline(motion, structure, fps, ActivityScoringConfig(**config)).activity
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Cases reproduced in the review of the first scoring version."""
+
+    FPS = (24.0, 30.0, 60.0)
+
+    def test_distant_outlier_does_not_zero_a_moderate_sparse_segment(self) -> None:
+        motion = np.zeros(360)
+        motion[40:55] = 10.0
+        alone = _activity(motion)
+        motion[280] = 110.0
+        with_outlier = _activity(motion)
+        self.assertAlmostEqual(alone[47], 0.4)  # was 0.4 before the fix too
+        self.assertAlmostEqual(with_outlier[47], alone[47])  # was 0.0
+        self.assertGreater(with_outlier[280], 0.0)
+
+    def test_moderate_segment_keeps_its_level_with_several_outliers(self) -> None:
+        motion = np.zeros(900)
+        motion[100:130] = 10.0
+        motion[[300, 500, 700]] = [80.0, 200.0, 1000.0]
+        activity = _activity(motion)
+        self.assertGreater(activity[115], 0.3)
+        self.assertTrue(np.all(activity[[300, 500, 700]] > 0.3))
+
+    def test_single_impulse_has_a_unique_maximum_on_its_frame(self) -> None:
+        for fps in self.FPS:
+            count = int(6 * fps)
+            middle = count // 2
+            for name, value in (("motion", 50.0), ("structure", 80.0)):
+                with self.subTest(fps=fps, signal=name):
+                    signal = np.zeros(count)
+                    signal[middle] = value
+                    activity = (
+                        _activity(signal, fps=fps) if name == "motion"
+                        else _activity(np.zeros(count), signal, fps=fps)
+                    )
+                    self.assertEqual(int(np.argmax(activity)), middle)
+                    self.assertEqual(int(np.sum(activity == activity.max())), 1)
+                    self.assertGreater(activity[middle], 0.2)  # visible at 60 FPS too
+
+    def test_peaks_of_different_strength_keep_their_order(self) -> None:
+        motion = np.zeros(300)
+        motion[[60, 150, 240]] = [20.0, 60.0, 40.0]
+        activity = _activity(motion)
+        self.assertTrue(0 < activity[60] < activity[240] < activity[150])
+
+    def test_constant_signal_is_flat(self) -> None:
+        for value in (0.0, 1.5, 30.0, 500.0):
+            with self.subTest(value=value):
+                activity = _activity(np.full(300, value))
+                self.assertEqual(len(set(activity.tolist())), 1)
+                self.assertEqual(activity[0], 0.0)  # nothing stands out
+
+    def test_dense_signal_uses_the_range_and_keeps_order(self) -> None:
+        rng = np.random.default_rng(1)
+        motion = np.sort(rng.uniform(5, 60, 600))  # rising activity
+        activity = _activity(motion, smoothing_seconds=0)
+        self.assertTrue(np.all(np.diff(activity) >= 0))
+        self.assertGreater(activity[-1], 0.55)
+        self.assertEqual(activity[0], 0.0)
+
+    def test_noise_is_thresholded_before_smoothing(self) -> None:
+        # Sub-threshold noise next to a peak is not averaged into neighbours.
+        motion = np.zeros(200)
+        motion[::2] = 2.6  # (2.6 - 2) / 12 * 0.6 = 0.03 < 0.05
+        activity = _activity(motion)
+        self.assertTrue(np.all(activity == 0))
+        motion[100] = 60.0
+        activity = _activity(motion)
+        self.assertTrue(np.all(activity[:97] == 0) and np.all(activity[104:] == 0))
+        self.assertEqual(int(np.argmax(activity)), 100)
+
+    def test_static_noise_is_not_amplified(self) -> None:
+        rng = np.random.default_rng(3)
+        for fps in self.FPS:
+            with self.subTest(fps=fps):
+                count = int(5 * fps)
+                motion = np.abs(rng.normal(0, 0.7, count))  # below the 2.0 floor
+                structure = np.abs(rng.normal(0, 0.3, count))  # below the 1.0 floor
+                self.assertTrue(np.all(_activity(motion, structure, fps=fps) == 0))
+
+    def test_impulses_at_the_edges(self) -> None:
+        for position in (0, -1):
+            with self.subTest(position=position):
+                motion = np.zeros(300)
+                motion[position] = 50.0
+                activity = _activity(motion)
+                self.assertEqual(int(np.argmax(activity)), position % 300)
+                self.assertEqual(int(np.sum(activity == activity.max())), 1)
+
+    def test_very_short_clips(self) -> None:
+        self.assertEqual(_activity(np.zeros(0)).size, 0)
+        self.assertTrue(np.all(_activity(np.array([0.0])) == 0))
+        for count in (2, 3, 5):
+            with self.subTest(count=count):
+                motion = np.zeros(count)
+                motion[-1] = 50.0
+                activity = _activity(motion)
+                self.assertEqual(int(np.argmax(activity)), count - 1)
+                self.assertTrue(np.all((activity >= 0) & (activity <= 1)))
+        scorer = ActivityScorer(30.0)
+        self.assertEqual(len(scorer.finish()), 0)
+        scorer.update(np.zeros((8, 8, 3), dtype=np.uint8))
+        single = scorer.finish()
+        self.assertEqual((len(single), single.activity[0]), (1, 0.0))
+
+
 class ConfigTests(unittest.TestCase):
     def test_validation(self) -> None:
         for bad in (
@@ -178,6 +290,8 @@ class ConfigTests(unittest.TestCase):
             {"fast_tau_seconds": 1.0, "slow_tau_seconds": 0.5},
             {"smoothing_seconds": float("nan")},
             {"noise_threshold": 1.0},
+            {"raw_weight": 1.5},
+            {"raw_weight": -0.1},
             {"unknown": 1},
         ):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
@@ -225,16 +339,21 @@ class ScorerSignalTests(unittest.TestCase):
         # The first frame that differs already has motion; the one before has none.
         # A flash peaks on its own frame; after a cut the fast EMA needs about
         # three of its time constants (0.15 s) to converge, so the peak may follow.
+        # Both saturate the normalised motion for a few frames, so the activity
+        # maximum lies on a short plateau: within 0.1 s after a flash and within
+        # 0.15 s plus half the smoothing window after a cut.
         for fps in self.FPS:
             with self.subTest(fps=fps):
                 event = int(3 * fps)
-                for make, max_lag in ((_flash_at(event), 0), (_cut_at(3.0), int(0.15 * fps))):
+                for make, max_lag, max_peak in (
+                    (_flash_at(event), 0, 3.1), (_cut_at(3.0), int(0.15 * fps), 3.25),
+                ):
                     timeline = _score(make, fps)
                     self.assertLess(timeline.motion[event - 1], 1e-3)
                     self.assertGreater(timeline.motion[event], 10.0)
                     self.assertTrue(event <= int(np.argmax(timeline.motion)) <= event + max_lag)
                     peak = timeline.timestamps[int(np.argmax(timeline.activity))]
-                    self.assertTrue(3.0 - 1e-9 <= peak <= 3.15, (fps, peak))
+                    self.assertTrue(3.0 - 1e-9 <= peak <= max_peak, (fps, peak))
                     self.assertAlmostEqual(timeline.timestamps[event], event / fps)
 
     def test_single_frame_flash_is_a_visible_rare_peak(self) -> None:

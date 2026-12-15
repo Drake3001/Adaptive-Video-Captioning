@@ -1,14 +1,14 @@
 """Allocation contract and the Gaussian allocator, without decoding any video."""
 
-import hashlib
 import json
 import random
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import gaussian_scenarios
 import numpy as np
-from test_preprocessing_adaptive_memory import TrackingReader, _sample
+from test_preprocessing_adaptive_memory import TrackingReader
 
 from video_captioning.preprocessing.sampling import allocation as allocation_module
 from video_captioning.preprocessing.sampling.allocation import (
@@ -24,53 +24,28 @@ from video_captioning.preprocessing.sampling.allocation import (
 GOLDEN = Path(__file__).parent / "data" / "gaussian_selection_13a50c6.json"
 
 
-def _golden_scenarios():
-    """The scenarios recorded in ``GOLDEN`` (same generator as when recording)."""
-    for count in (400, 6000):
-        for seed in (0, 7, 123):
-            for max_frames in (None, 10, 32):
-                for context in (0, 3, 8):
-                    for pattern in ("sparse", "dense", "periodic"):
-                        yield count, seed, max_frames, context, pattern
-
-
-class CountingReader(TrackingReader):
-    """``TrackingReader`` metadata and pass counting, without tracking images
-    (the recorded selections depend on the detector script only)."""
-
-    def iter_frames(self, path, *, max_dim, metadata=None):
-        self.passes += 1
-        image = np.zeros((2, 2, 3), dtype=np.uint8)
-        for _ in range(self.count):
-            yield image
-
-
-def _flags(pattern: str, count: int, seed: int) -> list[bool]:
-    rnd = random.Random(1000 + seed)
-    if pattern == "sparse":
-        return [i == 0 or rnd.random() < 0.01 for i in range(count)]
-    if pattern == "dense":
-        return [rnd.random() < 0.3 for _ in range(count)]
-    return [i % 250 == 0 for i in range(count)]
-
-
 class GaussianRegressionTests(unittest.TestCase):
+    """Selections and decoding passes equal those recorded from ``git archive 13a50c6``."""
+
     def test_selections_and_passes_match_13a50c6(self) -> None:
         recorded = json.loads(GOLDEN.read_text())["selections"]
-        scenarios = list(_golden_scenarios())
-        self.assertEqual(len(scenarios), len(recorded))
-        for count, seed, max_frames, context, pattern in scenarios:
-            key = f"{count}/{seed}/{max_frames}/{context}/{pattern}"
+        scenarios = list(gaussian_scenarios.scenarios())
+        self.assertEqual(sorted(key for key, *_ in scenarios), sorted(recorded))
+        for key, count, flags, scores, max_frames, context, seed in scenarios:
             with self.subTest(key=key):
-                scores = [random.Random(seed * 31 + 5).random() * 100 for _ in range(count)]
-                reader = CountingReader(count)
-                result = _sample(
-                    reader, _flags(pattern, count, seed).__getitem__, scores,
-                    max_frames=max_frames, context_frames=context, seed=seed,
-                )
-                indices = [frame.index for frame in result.frames]
-                digest = hashlib.sha256(json.dumps(indices).encode()).hexdigest()[:16]
-                self.assertEqual([reader.passes, len(indices), digest], recorded[key])
+                passes, indices = gaussian_scenarios.run(count, flags, scores, max_frames, context, seed)
+                self.assertEqual([passes, len(indices), gaussian_scenarios.digest(indices)], recorded[key])
+
+    def test_recorded_scenarios_cover_both_paths_and_score_variety(self) -> None:
+        recorded = json.loads(GOLDEN.read_text())["selections"]
+        self.assertEqual({passes for passes, *_ in recorded.values()}, {1, 2})
+        self.assertTrue(all(recorded[k][0] == 1 for k in recorded if k.startswith("one-pass/")))
+        varied = [scores for key, _c, _f, scores, *_ in gaussian_scenarios.scenarios()
+                  if key.startswith("varied/")]
+        self.assertTrue(all(len(set(scores)) == len(scores) for scores in varied))
+        peaks = next(s for key, _c, _f, s, *_ in gaussian_scenarios.scenarios() if key.startswith("peaks/"))
+        strengths = [peaks[i] for i in range(0, 6000, 500)]
+        self.assertEqual(len(set(strengths)), len(strengths))  # distinct peak ranking
 
 
 def _marks(indices, fps: float = 30.0, scores=None) -> list[FrameMark]:
@@ -142,9 +117,31 @@ class AllocationContractTests(unittest.TestCase):
             ([1, 1], "strictly increasing"),
             ([1, 2, 3, 4], "more than max_frames"),
             ([1, 9], "not a candidate"),
+            ([True, 2], "integers"),
+            ([1.0, 2], "integers"),
+            ([1, 2.5], "integers"),
+            ([np.bool_(True)], "integers"),
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(AllocationError, message):
                 check_allocation(bad, budget, available)
+
+    def test_numpy_integers_are_accepted_and_returned_as_int(self) -> None:
+        result = check_allocation(np.array([1, 3], dtype=np.int64), AllocationBudget(3, 0), {1, 3})
+        self.assertEqual(result, [1, 3])
+        self.assertTrue(all(type(value) is int for value in result))
+
+    def test_gaussian_candidates_must_be_unique_per_group_and_consistent(self) -> None:
+        mark = FrameMark(index=5, timestamp=5 / 30, score=1.0)
+        GaussianCandidates([mark], [mark], 1.0)  # same frame in both groups is allowed
+        for important, background, message in (
+            ([mark, mark], [], "listed twice"),
+            ([], [mark, mark], "listed twice"),
+            ([mark], [FrameMark(index=5, timestamp=5 / 30, score=2.0)], "different marks"),
+            ([FrameMark(index=True, timestamp=0.0, score=0.0)], [], "integers"),
+            ([FrameMark(index=1.0, timestamp=0.0, score=0.0)], [], "integers"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                GaussianCandidates(important, background, 1.0)
 
     def test_budget_validation(self) -> None:
         AllocationBudget(None, 0)

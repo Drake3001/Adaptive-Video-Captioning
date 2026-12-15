@@ -17,10 +17,16 @@ belongs to that frame and not to the previous one):
 The EMA rates are set by time constants in seconds, so the signals mean the
 same at 24, 30 or 60 FPS. A change shows up on the frame where it happens;
 after a lasting change (a cut) the signal still rises for about three fast
-time constants (0.15 s by default) and fades within about two slow ones. Each signal is then normalised robustly to [0, 1]
-(:func:`normalize_robust`), the two are combined with ``motion_weight`` and
-``structure_weight``, smoothed with a short centred window (no time shift) and
-values below ``noise_threshold`` are set to 0.
+time constants (0.15 s by default) and fades within about two slow ones.
+
+Each signal is then normalised robustly to [0, 1] (:func:`normalize_robust`)
+and the two are combined with ``motion_weight`` and ``structure_weight``.
+Values below ``noise_threshold`` are set to 0 *before* smoothing, so noise is
+never spread into neighbouring frames. The result mixes the thresholded value
+of each frame (``raw_weight``) with a short centred moving average of it (no
+time shift): the average joins nearby activity, while the raw part keeps a
+single strong impulse visible at any frame rate and its maximum on its own
+frame.
 
 This module only scores. It is not used by the default ``adaptive`` method,
 which keeps its own change detector, so that method pays nothing for it.
@@ -39,6 +45,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from video_captioning.preprocessing.sampling.change_detector import downscale, to_gray
 
 MOTION_PERCENTILE = 95.0
+ACTIVE_PERCENTILE = 90.0
+"""Upper reference among the active values when activity is rare."""
 
 
 class ActivityScoringConfig(BaseModel):
@@ -66,7 +74,10 @@ class ActivityScoringConfig(BaseModel):
         0.2, ge=0, description="centred moving-average window; 0 disables smoothing"
     )
     noise_threshold: float = Field(
-        0.05, ge=0, lt=1, description="combined activity below this is set to 0"
+        0.05, ge=0, lt=1, description="combined activity below this is set to 0 before smoothing"
+    )
+    raw_weight: float = Field(
+        0.5, ge=0, le=1, description="share of the unsmoothed value in the final activity"
     )
 
     @model_validator(mode="after")
@@ -164,34 +175,39 @@ def activity_timeline(
         + config.structure_weight / total
         * normalize_robust(structure, config.structure_noise_floor, config.structure_min_range)
     )
-    window = smoothing_window(config.smoothing_seconds, fps)
-    activity = smooth_centered(combined, window)
-    activity[activity < config.noise_threshold] = 0.0
+    combined[combined < config.noise_threshold] = 0.0
+    smoothed = smooth_centered(combined, smoothing_window(config.smoothing_seconds, fps))
+    activity = config.raw_weight * combined + (1.0 - config.raw_weight) * smoothed
     timestamps = np.arange(len(motion), dtype=np.float64) / fps
     return ActivityTimeline(timestamps, motion, structure, np.clip(activity, 0.0, 1.0))
 
 
 def normalize_robust(values: np.ndarray, noise_floor: float, min_range: float) -> np.ndarray:
-    """Map ``values`` to [0, 1] using the 5th–95th percentile range.
+    """Map ``values`` to [0, 1] with a robust scale that has a lower bound.
 
     - Values at or below ``noise_floor`` become 0, so static sensor noise is
-      not stretched into activity; the lower reference is never below it.
-    - The range is at least ``min_range``, so a nearly constant signal stays
-      near 0 instead of being amplified, and a zero range cannot divide by 0.
-    - When the percentile range is empty because activity is very rare (e.g. a
-      single peak in a static video), the maximum is used as the upper
-      reference, so such a peak still reaches 1 when it is strong enough.
+      not stretched into activity. The lower reference is the 5th percentile,
+      but never below the floor.
+    - The upper reference is the 95th percentile, or the 90th percentile of
+      the active values (those above the floor) if that is higher. With rare
+      activity the overall 95th percentile is still noise; the percentile of
+      the active values then sets the scale, so a few distant outliers cannot
+      push a moderate segment down to 0, while isolated peaks of different
+      strength keep their order.
+    - The scale is at least ``min_range``: a nearly constant signal is not
+      amplified and a zero range cannot divide by 0.
     - Values above the upper reference are clipped to 1, so a few extreme
       peaks do not compress the rest of the signal.
     """
     values = np.asarray(values, dtype=np.float64)
     if values.size == 0:
         return np.zeros(0, dtype=np.float64)
-    low, high = np.percentile(values, [5.0, 95.0])
-    low = max(float(low), noise_floor)
-    high = float(high)
-    if high <= low:
-        high = float(values.max())
+    low_percentile, high_percentile = np.percentile(values, [5.0, 95.0])
+    low = max(float(low_percentile), noise_floor)
+    active = values[values > noise_floor]
+    high = float(high_percentile)
+    if active.size:
+        high = max(high, float(np.percentile(active, ACTIVE_PERCENTILE)))
     scale = max(high - low, min_range)
     normalized = np.clip((values - low) / scale, 0.0, 1.0)
     normalized[values <= noise_floor] = 0.0

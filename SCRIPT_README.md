@@ -1,30 +1,30 @@
 # Scripts
 
-All commands are run from the project root (`AMD/`).
+Run these examples from the repository root.
 
 Install dependencies and register scripts first:
 
 ```bash
-uv sync
+uv sync --frozen
 ```
 
 ---
 
-## `bench`
+## `bench-preprocessing` (alias: `bench`)
 
-**Purpose:** Benchmark the preprocessing pipeline for all tasks in `tasks.json`. Optionally downloads videos (renamed to `{task_id}.mp4`), preprocesses each video sequentially, and writes a JSON timing report to `output/processing/`.
+**Purpose:** Benchmark `naive` preprocessing (OpenCV sampling, duplicate
+pruning and grid encoding). Processes videos sequentially and makes no model
+calls. Downloads default to `{task_id}.mp4` when the URL has no file extension.
 
 **Defined in:** `pyproject.toml` → `[project.scripts]`
 
 **Usage:**
 
 ```bash
-uv run bench
-uv run bench --tasks input/tasks.json
-uv run bench --skip_download=True
-uv run bench --fps 2 --max_dim 384 --prune_threshold 8 --grid_cols 3 --grid_rows 3
-uv run bench --runs 3
-uv run bench --help
+uv run bench-preprocessing --tasks input/tasks.json --skip_download=True
+uv run bench-preprocessing --fps 2 --max_dim 384 --prune_threshold 8 --grid_cols 3 --grid_rows 3
+uv run bench-preprocessing --runs 3
+uv run bench-preprocessing --help
 ```
 
 **Arguments:**
@@ -44,6 +44,51 @@ uv run bench --help
 | `--runs` | int | `1` | Repeat full benchmark N times |
 
 **Output:** `output/processing/bench_YYYYMMDD_HHMMSS.json` with run parameters, per-video metadata, frame/grid counts, and per-phase timings.
+
+---
+
+## `bench-model` (alias: `bench2`)
+
+Measures preprocessing and VLM requests using grid images. It does not run
+caption generation or score model quality. It reads model credentials and
+defaults from the environment, not pipeline YAML. Model calls may incur charges.
+
+```bash
+uv run bench-model --skip_download=True --prompt detailed_chronological --max_frames 32
+uv run bench-model --sequential=True --include_responses=True
+uv run bench-model --help
+```
+
+It accepts the input, output, frame and repeat arguments listed for
+`bench-preprocessing`, plus:
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--prompt` | all analysis prompts | Limit the run to one named prompt |
+| `--include_responses` | `False` | Include full model responses in the JSON report |
+| `--temperature`, `--max_tokens`, `--timeout_seconds` | model defaults | Override model settings |
+| `--sequential` | `False` | Use sequential execution and `naive` preprocessing |
+| `--max_download_workers` | `2` | Download limit in parallel mode |
+| `--max_preprocess_workers` | automatic | Preprocessing process count in parallel mode |
+| `--max_inference_workers` | `3` | Concurrent VLM requests in parallel mode |
+
+Parallel mode uses `smart` preprocessing, so `--fps` and `--prune_threshold`
+are accepted but only affect sequential mode. A parallel versus sequential
+comparison therefore also changes the frame-selection strategy.
+
+Reports are written to `output/vlm_output/bench_YYYYMMDD_HHMMSS.json` by default.
+They include per-task timings, input counts, prompt-level response previews and
+statuses, plus optional full responses. No measured results are bundled here.
+See [manual benchmark examples](test_suite.txt) for commands that vary these settings.
+
+## `show-output`
+
+Print the model outputs recorded for one task in a `bench-model` report.
+Bare filenames are also resolved under `output/vlm_output/`.
+
+```bash
+uv run show-output --file bench_YYYYMMDD_HHMMSS.json --task_id demo
+```
 
 ---
 
@@ -104,7 +149,7 @@ uv run upload-drive upload --help
 
 ```bash
 # 1. Run benchmark (writes JSON to output/processing/)
-uv run bench
+uv run bench-preprocessing
 
 # 2. Upload benchmark results to Drive
 uv run upload-drive upload --output_dir output/processing --subfolder_name bench_results
@@ -123,42 +168,42 @@ uv run upload-drive upload --output_dir output
 
 ---
 
-## `run` (`main`)
+## `run`
 
 **Purpose:** Run the full caption workflow: read tasks, download/preprocess videos (grid or
 frames mode), call the VLM and caption models, and write results JSON.
 
-**Defined in:** `src/main.py` → `pyproject.toml` `[project.scripts]` as `run`
+**Defined in:** `video_captioning.cli`, installed as `run`.
 
 **Usage:**
 
 ```bash
 uv run run
 uv run run --config config/pipeline.example.yaml
-uv run python src/main.py --config config/pipeline.yaml
+uv run python -m video_captioning --config config/pipeline.yaml
 ```
 
 **Arguments:**
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
-| `--config` | str | `config/pipeline.yaml` | Pipeline YAML; an explicit path must exist |
+| `--config` | str | `config/pipeline.yaml` | Pipeline YAML; a supplied path must exist |
 
-Inside a container `/input/tasks.json`, `/output/results.json` and a mounted
-`/config/pipeline.yaml` take precedence (see `README.md`).
+Inside a container, `/input/tasks.json` and `/output/results.json` take
+precedence when the corresponding mounts are present. A mounted
+`/config/pipeline.yaml` takes precedence only when `--config` is omitted.
+`uv run python src/main.py` remains a compatibility launcher in the checkout.
 
 ---
 
-## `preprocessing.preprocessing`
+## `python -m video_captioning.preprocessing`
 
 **Purpose:** Run the full preprocessing pipeline once for a single task — sample+downscale, prune, and build in-memory base64 grids.
-
-**Defined in:** `src/preprocessing/preprocessing.py` (`__main__`)
 
 **Usage:**
 
 ```bash
-uv run python -m preprocessing.preprocessing v1 videos/v1.mp4
+uv run python -m video_captioning.preprocessing v1 videos/v1.mp4
 ```
 
 **Arguments:**
@@ -168,7 +213,10 @@ uv run python -m preprocessing.preprocessing v1 videos/v1.mp4
 | `task_id` | yes | Task identifier |
 | `video_path` | yes | Path to the local video file |
 
-Processed output is held in memory (base64 grids). Use `preprocessing.api.preprocess()` from Python code for the public interface.
+The command prints a summary; it does not write the encoded images. From
+Python, use `video_captioning.preprocessing.api.preprocess()` to get the
+images and metadata. The old `python -m preprocessing.preprocessing` launcher
+still works from the editable checkout.
 
 ---
 

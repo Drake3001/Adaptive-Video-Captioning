@@ -93,6 +93,40 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(run_bench_task.await_count, 2)
 
+    @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
+    @patch("video_captioning.workflow.execution.StageWorkers.download")
+    async def test_model_benchmark_passes_grid_metadata_and_keeps_report_shape(
+        self, download_video: AsyncMock, preprocess_video: AsyncMock
+    ) -> None:
+        download_video.return_value = Path("videos/v1.mp4")
+        payload = _preprocessed_payload("v1")
+        preprocess_video.return_value = payload
+        client = MagicMock()
+        client.generate_from_frame_grids = AsyncMock(return_value='{"summary":"ok"}')
+        task = {"task_id": "v1", "video_url": "https://example.test/v1.mp4"}
+        options = PreprocessOptions(strategy="smart")
+        with patch("video_captioning.workflow.execution.ProcessPoolExecutor"):
+            (report,) = await run_model_benchmark_tasks(
+                [task],
+                model_client=client,
+                videos_dir=Path("videos"),
+                skip_download=True,
+                prompts=[TEST_PROMPT],
+                include_responses=True,
+                options=options,
+            )
+        preprocess_video.assert_awaited_once_with("v1", Path("videos/v1.mp4"), options)
+        client.generate_from_frame_grids.assert_awaited_once_with(
+            ["grid1"], TEST_PROMPT.system, TEST_PROMPT.user, grids_meta=payload.grids_meta
+        )
+        self.assertEqual(report["metadata"]["resolution"], "1920x1080")
+        self.assertEqual(report["counts"], {
+            "sampled": 6, "post_pruned": 6, "grids": 1, "model_requests": 1,
+        })
+        self.assertEqual(report["status"], "ok")
+        self.assertTrue(report["outputs"][0]["valid_json"])
+        self.assertEqual(report["outputs"][0]["response"], '{"summary":"ok"}')
+
     @patch("video_captioning.workflow.async_pipeline.async_generate_caption", new_callable=AsyncMock)
     async def test_tasks_overlap_across_stages(
         self,

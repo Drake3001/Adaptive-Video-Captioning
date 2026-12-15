@@ -1,4 +1,4 @@
-"""Print model responses for a task from a bench2 report."""
+"""Print model responses for a task from a bench-model report."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def _format_output_body(output: dict) -> str:
     preview = output.get("response_preview", "")
     return (
         f"{preview}\n\n"
-        "(Full response not stored. Re-run bench2 with --include_responses=True.)"
+        "(Full response not stored. Re-run bench-model with --include_responses=True.)"
     )
 
 

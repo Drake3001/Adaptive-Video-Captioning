@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -224,6 +225,19 @@ captions:
     def test_explicit_missing_config_does_not_fall_back(self) -> None:
         with self.assertRaises(ConfigError):
             main.main(config=str(self.tmp / "does-not-exist.yaml"))
+
+    def test_explicit_default_filename_does_not_use_mounted_config(self) -> None:
+        local_dir = self.tmp / "config"
+        local_dir.mkdir()
+        self._write_config("grid").rename(local_dir / "pipeline.yaml")
+        mounted_config = self._write_config("frames", name="mounted.yaml")
+        with (
+            chdir(self.tmp),
+            patch("video_captioning.cli._project_root", return_value=self.tmp),
+            patch("video_captioning.config.CONTAINER_CONFIG_PATH", mounted_config),
+        ):
+            main.main(config="config/pipeline.yaml")
+        self.assertEqual(self._vlm_client().generate_from_frame_grids.await_count, 2)
 
 
 class ConfigPathResolutionTests(unittest.TestCase):

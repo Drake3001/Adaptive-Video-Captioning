@@ -1,9 +1,22 @@
 # AMD
 
+This hackathon project turns video URLs or local recordings into captions in
+multiple styles. It selects and encodes video frames, asks a vision-language
+model (VLM) for structured analysis, then sends that analysis to a text model
+to write captions.
+
+- [Command reference](SCRIPT_README.md)
+- [Architecture and data flow](docs/architecture.md)
+- [YAML configuration and environment variables](docs/configuration.md)
+
 ## Setup
 
+Use Python 3.13 or newer with `uv`. The `smart` strategy also needs `ffmpeg`
+and `ffprobe` on `PATH`; the Docker image includes both. The `naive` strategy
+uses OpenCV and does not require the FFmpeg executables.
+
 ```bash
-uv sync
+uv sync --frozen
 cp credentials/.env.example credentials/.env   # then fill in your own keys (git-ignored)
 ```
 
@@ -22,9 +35,17 @@ Running `uv run run` without arguments uses the team's local
 `config/pipeline.yaml`. It expects videos already in `videos/` for the tasks
 in `input/tasks2.json` and requires both Fireworks and OpenRouter API keys.
 
-Input is a JSON list of `{"task_id", "video_url", "styles"?}`; output is a JSON list of
-`{"task_id", "captions": {style: text}}` written to `output.path`. A failed task keeps its
-entry with empty captions. `pipeline.upload_mode` selects `grid` or `frames`.
+The input is a JSON array, for example:
+
+```json
+[{"task_id": "demo", "video_url": "https://example.com/demo.mp4", "styles": ["formal"]}]
+```
+
+`styles` is optional. The result is a JSON array in input order, with records
+such as `{"task_id": "demo", "captions": {"formal": "A demo of the application."}}`.
+A failed task keeps its entry with empty strings for its caption styles.
+Choose `pipeline.upload_mode: grid` for JPEG contact sheets or `frames` for
+individual JPEGs.
 
 ### Docker
 
@@ -33,20 +54,33 @@ docker build -t amd-track2 .
 docker run --rm --env-file credentials/.env \
   -v "$PWD/input:/input:ro" -v "$PWD/output:/output" \
   amd-track2
-# optional: add -v "$PWD/my-config:/config:ro" (directory containing pipeline.yaml)
+# Optional: add -v "$PWD/my-config:/config:ro" before the image name.
 ```
 
-The container reads `/input/tasks.json`, writes `/output/results.json` and, if mounted,
-uses `/config/pipeline.yaml` instead of the bundled example configuration. Pass keys at
-runtime (`--env-file` or `-e OPENROUTER_API_KEY -e FIREWORKS_API_KEY`); do not use
-`--build-arg`/`ENV` for secrets, as they persist in image layers.
+With these mounts, the container reads `/input/tasks.json` and writes
+`/output/results.json`. The optional config mount must contain `pipeline.yaml`;
+otherwise the default uses the example config installed at `/app/config/pipeline.yaml`.
+Pass keys at runtime (`--env-file` or `-e OPENROUTER_API_KEY -e FIREWORKS_API_KEY`);
+do not use `--build-arg` or `ENV` for secrets, as they can persist in image layers.
+
+## Local checks
+
+```bash
+uv run --frozen python -m unittest discover -s tests
+uv run --frozen run --help
+```
+
+The test suite does not call external model APIs. Use `bench-preprocessing`
+(`bench`) to measure video preprocessing, or `bench-model` (`bench2`) to
+include configured model calls. See the [command reference](SCRIPT_README.md)
+for the strategy used by each benchmark mode.
 
 ## Output
 
 Write a list of dicts to a timestamped JSON file in any directory:
 
 ```python
-from file_io.api import configure_logging, save_output
+from video_captioning.io.api import configure_logging, save_output
 
 configure_logging()
 output_path = save_output(tasks, output_dir="output")
@@ -69,7 +103,7 @@ MODEL_MAX_TOKENS=512
 ```
 
 ```python
-from model_client import generate_text
+from video_captioning.models import generate_text
 
 text = generate_text(
     "You write concise captions for videos.",
@@ -80,7 +114,7 @@ text = generate_text(
 For VLM models, pass base64 images as raw base64 strings or full data URLs:
 
 ```python
-from model_client import generate_from_images_base64
+from video_captioning.models import generate_from_images_base64
 
 text = generate_from_images_base64(
     ["BASE64_FRAME_1", "data:image/jpeg;base64,BASE64_FRAME_2"],
@@ -92,7 +126,7 @@ text = generate_from_images_base64(
 For one image containing a grid of video frames:
 
 ```python
-from model_client import generate_from_frame_grid_base64
+from video_captioning.models import generate_from_frame_grid_base64
 
 text = generate_from_frame_grid_base64(
     "BASE64_FRAME_GRID",
@@ -149,7 +183,7 @@ uv run upload-drive upload --output_dir output --subfolder_name run_2026_07_09
 Or from Python:
 
 ```python
-from file_io.api import configure_logging, save_output, upload_to_drive
+from video_captioning.io.api import configure_logging, save_output, upload_to_drive
 
 configure_logging()
 

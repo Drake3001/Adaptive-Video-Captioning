@@ -79,7 +79,12 @@ class ActivityScoringConfig(BaseModel):
         0.2, ge=0, description="centred moving-average window; 0 disables smoothing"
     )
     noise_threshold: float = Field(
-        0.05, ge=0, lt=1, description="combined activity below this is set to 0 before smoothing"
+        0.05,
+        ge=0,
+        lt=1,
+        description="combined activity below this is set to 0 before smoothing; recognised "
+        "frames keep at least this value. With 0, only frames above the noise floor count, "
+        "and a constant signal (nothing stands out) gets activity 0, i.e. it is static",
     )
     raw_weight: float = Field(
         0.5, ge=0, le=1, description="share of the unsmoothed value in the final activity"

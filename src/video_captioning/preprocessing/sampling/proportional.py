@@ -5,29 +5,39 @@ Each window that contains frames gets a strength
 
     S = mean_weight * mean(activity) + (1 - mean_weight) * max(activity)
 
-and a weight ``S**alpha * coverage``, where ``coverage`` is the share of the
-window the video actually covers (below 1 only for a shorter last window).
+and a weight ``(S / max S)**alpha * coverage``, where ``coverage`` is the
+share of the window the video actually covers (below 1 only for a shorter
+last window). Dividing by the strongest window first keeps a large ``alpha``
+from underflowing every weight; the proportions do not change.
 For a budget of ``B = max_frames`` frames with ``C = min(context_frames, B)``
 context frames:
 
 1. ``B - C`` frames are apportioned to the windows by weight with the
-   largest-remainder method (ties: larger remainder, larger weight, earlier
-   window), never above a window's capacity (its active frames, and how many
-   fit at ``min_interval_seconds`` apart). What a window cannot take goes to
-   the other windows that still can, by weight.
+   largest-remainder method, never above a window's capacity (its active
+   frames, and how many fit at ``min_interval_seconds`` apart). What a window
+   cannot take goes to the other windows that still can, by weight. Leftover
+   slots go to larger remainders, then larger weights; windows still tied
+   (equal within :data:`TIE_TOLERANCE`, as with constant activity) are taken
+   evenly spread over time, so a constant video is covered from start to end
+   instead of from its first windows.
 2. In every window the strongest frames are taken (ties: earlier frame),
    keeping all selected frames at least ``min_interval_seconds`` apart, across
-   window borders too. A window whose remaining frames are all too close to
-   selected ones is exhausted and its share is apportioned again.
+   window borders too. Stronger windows choose first, so when two frames on
+   either side of a border are too close, the weaker window gives way. This
+   is greedy, not an optimal packing. A window whose remaining frames are all
+   too close to selected ones is exhausted and its share is apportioned again.
 3. ``C`` context frames, plus any active slots that could not be used, are
    placed one by one near the middle of the currently largest gap of the
    timeline (the stretches before the first and after the last selected frame
    count as gaps), again at least ``min_interval_seconds`` from every other
-   selected frame.
+   selected frame. This is greedy too: next to selected frames it can place
+   fewer frames than an optimal arrangement would.
 
-If no frame has any activity, ``B`` frames are spread evenly over the
-timeline. ``B`` is an upper bound: fewer frames are returned when the spacing
-cannot be kept otherwise. The result is strictly increasing frame indices
+If no frame has any activity, or no active frame is selected (context only),
+the frames are spread evenly over the timeline by :func:`_uniform`, which
+reaches the largest count the discrete frame times allow at the given
+spacing, up to ``B``. ``B`` is an upper bound: fewer frames are returned when
+the spacing cannot be kept otherwise. The result is strictly increasing frame indices
 without duplicates. Everything works on compact arrays of the frames and of
 the windows that contain frames, never on images; empty stretches of time do
 not allocate memory, and every loop places a frame or retires a window or gap,
@@ -97,6 +107,8 @@ class ProportionalAllocator:
         windows = _windows(times, activity, self.config)
         selected = _Selection(times, spacing)
         unused = _fill_windows(windows, activity, total - context, selected)
+        if len(selected) == 0:  # context only: spread it like static input
+            return _uniform(times, context + unused, spacing)
         _fill_gaps(selected, context + unused)
         return selected.indices()
 
@@ -171,7 +183,11 @@ def _profile(times: np.ndarray, activity: np.ndarray, config: ProportionalAlloca
     coverage = np.clip((np.minimum(window_starts + width, video_end) - window_starts) / width, 0.0, 1.0)
     if times.size == 1:
         coverage[:] = 1.0
-    weights = np.where(strength > 0, strength**config.alpha, 0.0) * coverage
+    # Scaled by the strongest window before the power, so a large alpha cannot
+    # underflow every weight to 0 (the proportions do not depend on the scale).
+    peak = float(strength.max())
+    relative = strength / peak if peak > 0 else strength
+    weights = np.where(strength > 0, relative**config.alpha, 0.0) * coverage
     return WindowProfile(window_starts.astype(np.float64), starts, stops, strength, coverage, weights)
 
 
@@ -242,13 +258,19 @@ class _Selection:
         return self._sorted_indices
 
 
+TIE_TOLERANCE = 1e-6
+"""Remainders, and weights relative to the largest, closer than this are equal."""
+
+
 def apportion(total: int, weights: np.ndarray, capacity: np.ndarray) -> np.ndarray:
     """Split ``total`` slots by ``weights`` with the largest-remainder method,
     never above ``capacity``; slots a full window cannot take go to the others.
 
-    Ties between equal remainders go to the larger weight, then the earlier
-    position. Returns integer shares that sum to ``min(total, capacity of the
-    windows with positive weight)``.
+    Leftover slots go to the largest remainders, then the larger weights.
+    Windows still tied after that (equal within :data:`TIE_TOLERANCE`, e.g.
+    constant activity) are chosen evenly spread over their time order, not
+    from the start. Returns integer shares that sum to ``min(total, capacity
+    of the windows with positive weight)``.
     """
     weights = np.asarray(weights, dtype=np.float64)
     capacity = np.asarray(capacity, dtype=np.int64)
@@ -269,11 +291,39 @@ def apportion(total: int, weights: np.ndarray, capacity: np.ndarray) -> np.ndarr
         base = np.floor(ideal).astype(np.int64)
         shares[positions] += base
         remaining -= int(base.sum())
-        remainders = np.round(ideal - base, 12)
-        order = np.lexsort((positions, -weights[positions], -remainders))
-        shares[positions[order[:remaining]]] += 1  # remaining < len(positions) here
+        if remaining:  # remaining < len(positions) here
+            shares[_largest_remainders(positions, ideal - base, weights[positions], remaining)] += 1
         remaining = 0
     return shares
+
+
+def _largest_remainders(
+    positions: np.ndarray, remainders: np.ndarray, weights: np.ndarray, count: int
+) -> np.ndarray:
+    """``count`` positions by remainder, then weight; a tie group that only
+    partly fits contributes members evenly spread over its time order."""
+    remainder_key = np.round(remainders / TIE_TOLERANCE)
+    weight_key = np.round(weights / weights.max() / TIE_TOLERANCE)
+    order = np.lexsort((positions, -weight_key, -remainder_key))
+    chosen: list[int] = []
+    start = 0
+    while len(chosen) < count:
+        stop = start + 1
+        while (
+            stop < order.size
+            and remainder_key[order[stop]] == remainder_key[order[start]]
+            and weight_key[order[stop]] == weight_key[order[start]]
+        ):
+            stop += 1
+        group = order[start:stop]  # in time order (positions ascending)
+        need = count - len(chosen)
+        if group.size <= need:
+            chosen.extend(positions[group].tolist())
+        else:
+            picks = np.floor((np.arange(need) + 0.5) * group.size / need).astype(np.int64)
+            chosen.extend(positions[group[picks]].tolist())
+        start = stop
+    return np.asarray(chosen, dtype=np.int64)
 
 
 def _fill_windows(windows: _Windows, activity: np.ndarray, slots: int, selected: _Selection) -> int:
@@ -285,7 +335,8 @@ def _fill_windows(windows: _Windows, activity: np.ndarray, slots: int, selected:
         if quotas.sum() == 0:
             break
         placed_total = 0
-        for w in np.flatnonzero(quotas):
+        # Stronger windows pick first, so a border conflict is lost by the weaker one.
+        for w in sorted(np.flatnonzero(quotas), key=lambda w: (-windows.weights[w], w)):
             placed = 0
             keep: list[int] = []
             for frame in pending[w]:
@@ -370,16 +421,52 @@ def _nearest_fitting(selected: _Selection, target: float, low: float, high: floa
 
 
 def _uniform(times: np.ndarray, total: int, spacing: float) -> list[int]:
-    """Up to ``total`` frames at the centres of equal parts of the timeline."""
+    """Up to ``total`` frames near the centres of equal parts of the timeline,
+    at least ``spacing`` apart, and as many as the discrete frame times allow.
+
+    The largest feasible count comes from a greedy pass from the start. For
+    that count, the latest index each pick may take so that the remaining
+    picks still fit is computed backwards from the end; every pick is then the
+    frame nearest to its target between the earliest index the spacing allows
+    and that latest index. Each step is a binary search, so the cost is
+    O(count * log N).
+    """
+    n = times.size
+    if n == 0 or total <= 0:
+        return []
+    limit = spacing - _EPS
+
+    if spacing <= 0:
+        count = min(total, n)  # without spacing every frame can be its own pick
+    else:
+        count, index = 1, 0
+        while count < total:
+            index = int(np.searchsorted(times, times[index] + limit, side="left"))
+            if index >= n:
+                break
+            count += 1
+
+    latest = np.empty(count, dtype=np.int64)
+    latest[-1] = n - 1
+    for j in range(count - 2, -1, -1):
+        if spacing <= 0:
+            latest[j] = latest[j + 1] - 1
+        else:
+            latest[j] = int(np.searchsorted(times, times[latest[j + 1]] - limit, side="right")) - 1
+
     first, last = float(times[0]), float(times[-1])
-    span = last - first
-    count = min(total, times.size)
-    if spacing > 0:  # centres of equal parts are span / count apart
-        count = min(count, max(1, int(math.floor(span / spacing + _EPS))))
-    targets = first + (np.arange(count) + 0.5) * (span / count)
-    selected = _Selection(times, spacing)
-    for target in targets:
-        index = _nearest_fitting(selected, float(target), first, last)
-        if index is not None:
-            selected.add(index)
-    return selected.indices()
+    targets = first + (np.arange(count) + 0.5) * ((last - first) / count)
+    picks: list[int] = []
+    for j, target in enumerate(targets):
+        if not picks:
+            low = 0
+        elif spacing <= 0:
+            low = picks[-1] + 1
+        else:
+            low = int(np.searchsorted(times, times[picks[-1]] + limit, side="left"))
+        high = int(latest[j])  # low <= high: the backward pass proves it is feasible
+        pos = min(max(int(np.searchsorted(times, target, side="left")), low), high)
+        if pos > low and target - times[pos - 1] <= times[pos] - target:
+            pos -= 1
+        picks.append(pos)
+    return picks

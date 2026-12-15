@@ -63,13 +63,26 @@ class ApportionTests(unittest.TestCase):
         self.assertEqual(apportion(10, np.array([5.0, 3.0, 2.0]), caps).tolist(), [5, 3, 2])
         self.assertEqual(apportion(7, np.array([5.0, 3.0, 2.0]), caps).tolist(), [4, 2, 1])
 
-    def test_ties_go_to_the_larger_weight_then_the_earlier_window(self) -> None:
+    def test_ties_go_to_the_larger_weight_then_spread_over_time(self) -> None:
         caps = np.array([10, 10, 10])
-        self.assertEqual(apportion(1, np.array([1.0, 1.0, 1.0]), caps).tolist(), [1, 0, 0])
-        self.assertEqual(apportion(2, np.array([1.0, 1.0, 1.0]), caps).tolist(), [1, 1, 0])
+        self.assertEqual(apportion(1, np.array([1.0, 1.0, 1.0]), caps).tolist(), [0, 1, 0])
+        self.assertEqual(apportion(2, np.array([1.0, 1.0, 1.0]), caps).tolist(), [1, 0, 1])
         # Remainders 0.5 / 0.5 after base [1, 0]: weight 3 wins over weight 1.
         self.assertEqual(apportion(2, np.array([3.0, 1.0]), np.array([10, 10])).tolist(), [2, 0])
-        self.assertEqual(apportion(3, np.array([1.0, 1.0]), np.array([10, 10])).tolist(), [2, 1])
+        self.assertEqual(apportion(3, np.array([1.0, 1.0]), np.array([10, 10])).tolist(), [1, 2])
+
+    def test_partial_tie_group_is_spread_and_weights_still_rank(self) -> None:
+        # 60 equal windows, 3 slots: centres of three equal parts, not the first three.
+        shares = apportion(3, np.ones(60), np.full(60, 4))
+        self.assertEqual(np.flatnonzero(shares).tolist(), [10, 30, 50])
+        # Differences far above the tolerance still decide before the spreading.
+        weights = np.ones(60)
+        weights[[2, 3]] = 1.5
+        # The last slot goes to the middle of the 58 still tied windows.
+        self.assertEqual(np.flatnonzero(apportion(3, weights, np.full(60, 4))).tolist(), [2, 3, 31])
+        # Differences within the tolerance count as a tie.
+        jitter = 1 + 1e-12 * np.random.default_rng(0).standard_normal(60)
+        self.assertEqual(np.flatnonzero(apportion(3, jitter, np.full(60, 4))).tolist(), [10, 30, 50])
 
     def test_capacity_is_respected_and_the_rest_redistributed(self) -> None:
         shares = apportion(10, np.array([8.0, 1.0, 1.0]), np.array([2, 10, 10]))
@@ -197,9 +210,9 @@ class ProportionalAllocationTests(unittest.TestCase):
         no_context = _allocate(signal, 6, 0)
         times = signal.timestamps[no_context]
         self.assertTrue(all((4.0 <= t < 8.0) or (20.0 <= t < 21.0) for t in times))
-        only_context = _allocate(signal, 4, 10)
-        self.assertEqual(len(only_context), 4)
-        self.assertAlmostEqual(float(signal.timestamps[only_context[0]]), 7.5, delta=0.1)
+        only_context = _allocate(signal, 4, 10)  # C >= B: spread like static input
+        expected = (np.arange(4) + 0.5) * (signal.timestamps[-1] / 4)
+        self.assertTrue(np.allclose(signal.timestamps[only_context], expected, atol=1 / 30))
 
     def test_budget_of_one(self) -> None:
         signal = _bursts(30.0, 10.0, {(3.0, 4.0): 0.4, (7.0, 7.1): 1.0})
@@ -261,6 +274,97 @@ class ProportionalAllocationTests(unittest.TestCase):
         result = _allocate(_signal(activity), 240, 8)
         self.assertLess(time.perf_counter() - start, 3.0)
         self.assertEqual(len(result), 240)
+
+
+def _max_spaced(times: np.ndarray, spacing: float) -> int:
+    """Reference: the largest subset with pairwise gaps >= spacing (brute force)."""
+    from itertools import combinations
+
+    for size in range(len(times), 0, -1):
+        for subset in combinations(range(len(times)), size):
+            if all(times[b] - times[a] >= spacing - 1e-9 for a, b in zip(subset, subset[1:])):
+                return size
+    return 0
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Cases reproduced in the review of the first proportional allocator."""
+
+    def test_constant_activity_is_spread_over_the_whole_video(self) -> None:
+        times = np.arange(1800) / 30
+        for name, activity in (
+            ("constant", np.full(1800, 0.5)),
+            ("near-constant", 0.5 + 1e-12 * np.random.default_rng(0).standard_normal(1800)),
+        ):
+            with self.subTest(signal=name):
+                result = _allocate(Signal(times, activity), 3, 0)
+                self.assertTrue(np.allclose(times[result], [10, 30, 50], atol=1.0), times[result])
+        result = _allocate(Signal(times, np.full(1800, 0.5)), 6, 0)
+        self.assertTrue(np.allclose(times[result], [5, 15, 25, 35, 45, 55], atol=1.0))
+
+    def test_constant_motion_through_the_scorer_is_spread(self) -> None:
+        from video_captioning.preprocessing.sampling.activity import (
+            ActivityScoringConfig,
+            activity_timeline,
+        )
+
+        motion = np.full(1800, 30.0)
+        motion[0] = 0.0  # the scorer's first frame has no motion
+        for threshold in (0.05, 0.0):
+            with self.subTest(noise_threshold=threshold):
+                timeline = activity_timeline(
+                    motion, np.zeros(1800), 30.0, ActivityScoringConfig(noise_threshold=threshold)
+                )
+                result = _allocate(timeline, 3, 0)
+                self.assertTrue(np.allclose(timeline.timestamps[result], [10, 30, 50], atol=1.0))
+
+    def test_zero_signal_reaches_the_feasible_count(self) -> None:
+        signal = _signal(np.zeros(30))  # 0 .. 0.967 s
+        result = _allocate(signal, 4, 0)
+        self.assertEqual(len(result), 4)
+        self.assertGreaterEqual(_min_gap(signal, result), 0.25 - 1e-9)
+
+    def test_context_only_uses_both_ends_when_needed(self) -> None:
+        for activity in (np.ones(3), np.zeros(3)):
+            with self.subTest(activity=activity.tolist()):
+                signal = Signal(np.array([0.0, 0.5, 1.0]), activity)
+                self.assertEqual(_allocate(signal, 2, 2, min_interval_seconds=0.75), [0, 2])
+
+    def test_uniform_count_matches_the_brute_force_reference(self) -> None:
+        rng = np.random.default_rng(7)
+        for case in range(300):
+            count = int(rng.integers(1, 11))
+            times = np.sort(np.round(rng.uniform(0, 3, count), 2))
+            spacing = float(rng.choice([0.0, 0.1, 0.25, 0.5, 1.0]))
+            budget = int(rng.integers(1, 12))
+            with self.subTest(case=case, times=times.tolist(), spacing=spacing, budget=budget):
+                signal = Signal(times, np.zeros(count))
+                result = _allocate(signal, budget, 0, min_interval_seconds=spacing)
+                self.assertEqual(len(result), min(budget, _max_spaced(times, spacing)))
+                self.assertGreaterEqual(_min_gap(signal, result), spacing - 1e-9)
+
+    def test_large_budget_is_bounded_by_spacing_and_fast(self) -> None:
+        signal = _signal(np.zeros(18_000))  # 600 s
+        start = time.perf_counter()
+        result = _allocate(signal, 100_000, 0)
+        self.assertLess(time.perf_counter() - start, 2.0)
+        # 0.25 s at 30 FPS needs 7.5 frames, so every 8th frame: 18000 / 8.
+        self.assertEqual(len(result), 2250)
+        self.assertGreaterEqual(_min_gap(signal, result), 0.25 - 1e-9)
+        self.assertEqual(len(_allocate(signal, 100_000, 0, min_interval_seconds=0)), 18_000)
+
+    def test_huge_alpha_keeps_weights(self) -> None:
+        activity = np.zeros(300)
+        activity[:150] = np.linspace(0.05, 0.07, 150)
+        profile = window_profile(_signal(activity), ProportionalAllocationConfig(alpha=300))
+        self.assertAlmostEqual(float(profile.weight.max()), 1.0)
+        result = _allocate(_signal(activity), 4, 0, alpha=300)
+        self.assertTrue(all(4.0 <= t < 5.0 for t in _signal(activity).timestamps[result]))
+
+    def test_border_conflict_is_lost_by_the_weaker_window(self) -> None:
+        activity = np.zeros(60)
+        activity[[18, 29, 30]] = [0.4, 0.6, 1.0]
+        self.assertEqual(_allocate(_signal(activity), 2, 0), [18, 30])
 
 
 class PropertyTests(unittest.TestCase):

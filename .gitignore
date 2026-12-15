@@ -9,15 +9,22 @@ wheels/
 # Virtual environments
 .venv
 
-# Environment and credentials
+# Environment and credentials (never commit real keys/tokens)
 .env
+.env.*
+*.env
+!.env.example
+!credentials/.env.example
 credentials/**
 !credentials/
-!credentials/.env.example
+*.pem
+*.key
+*.p12
+token.json
+oauth-client*.json
+client_secret*.json
+service-account*.json
 
 # Generated output
 output/
 videos/
-
-# Credentials
-.env

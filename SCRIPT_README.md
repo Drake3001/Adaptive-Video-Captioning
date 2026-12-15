@@ -110,10 +110,10 @@ uv run bench
 uv run upload-drive upload --output_dir output/processing --subfolder_name bench_results
 ```
 
-Or with the `main` demo output:
+Or with the `run` workflow output:
 
 ```bash
-uv run python src/main.py
+uv run run
 uv run upload-drive upload --output_dir output
 ```
 
@@ -123,19 +123,29 @@ uv run upload-drive upload --output_dir output
 
 ---
 
-## `main`
+## `run` (`main`)
 
-**Purpose:** Demo script for the `file_io` module. Reads `input/tasks.json` and writes a timestamped JSON file to `output/`.
+**Purpose:** Run the full caption workflow: read tasks, download/preprocess videos (grid or
+frames mode), call the VLM and caption models, and write results JSON.
 
-**Defined in:** `src/main.py` (not registered in `pyproject.toml`)
+**Defined in:** `src/main.py` → `pyproject.toml` `[project.scripts]` as `run`
 
 **Usage:**
 
 ```bash
-uv run python src/main.py
+uv run run
+uv run run --config config/pipeline.example.yaml
+uv run python src/main.py --config config/pipeline.yaml
 ```
 
-**Arguments:** None.
+**Arguments:**
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `--config` | str | `config/pipeline.yaml` | Pipeline YAML; an explicit path must exist |
+
+Inside a container `/input/tasks.json`, `/output/results.json` and a mounted
+`/config/pipeline.yaml` take precedence (see `README.md`).
 
 ---
 

@@ -1,0 +1,260 @@
+"""Regression tests for the ``main`` entry point (config -> input -> workflow -> output).
+
+The model client factory, video download and preprocessing worker are
+replaced by test doubles so these tests run offline.
+"""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from video_captioning import cli as main
+from video_captioning import config as workflow_config
+from video_captioning.config import ConfigError, load_pipeline_config
+from video_captioning.models.prompts import load_prompt
+from video_captioning.preprocessing.options import PreprocessOptions, UploadMode
+from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+STYLES = ["formal", "sarcastic", "humorous_tech", "humorous_non_tech"]
+
+
+class FakeModelClient:
+    """Stands in for AsyncModelClient; records calls, never touches the network."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.generate_from_frame_grids = AsyncMock(return_value='{"summary": "grid analysis"}')
+        self.generate_from_individual_frames = AsyncMock(
+            return_value='```json\n{"summary": "frame analysis"}\n```'
+        )
+        self.generate_text = AsyncMock(side_effect=self._caption)
+
+    async def _caption(self, system: str, user: str, **_kwargs: Any) -> str:
+        return f"caption via {self.kwargs.get('model')}"
+
+
+def _preprocessed(task_id: str, upload_mode: UploadMode) -> PreprocessedVideo:
+    frames = upload_mode == "frames"
+    return PreprocessedVideo(
+        upload_mode=upload_mode,
+        metadata=VideoMetadata(f"videos/{task_id}.mp4", 2.0, 1.0, 2, 64, 64),
+        sampled_count=2,
+        post_pruned_count=2,
+        frame_timestamps=[0.0, 1.0],
+        frames_b64=["ZnJhbWUx", "ZnJhbWUy"] if frames else [],
+        grids=[] if frames else [GridImage("Z3JpZA==", 2, 2, 0, 2, 1, 128, 64)],
+    )
+
+
+class MainEntrypointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.clients: list[FakeModelClient] = []
+        self.preprocess_options: list[PreprocessOptions] = []
+        self.downloads: list[tuple[str, bool]] = []
+        self.fail_task_ids: set[str] = set()
+
+        # Container paths point at non-existent locations unless a test opts in.
+        missing = self.tmp / "absent"
+        for target, value in (
+            ("video_captioning.cli.CONTAINER_INPUT_PATH", missing / "input" / "tasks.json"),
+            ("video_captioning.cli.CONTAINER_OUTPUT_PATH", missing / "output" / "results.json"),
+            ("video_captioning.config.CONTAINER_CONFIG_PATH", missing / "config" / "pipeline.yaml"),
+            ("video_captioning.cli.configure_logging", MagicMock()),
+            ("video_captioning.workflow.application.create_async_model_client", self._make_client),
+            ("video_captioning.workflow.execution.StageWorkers.download", self._fake_download),
+            ("video_captioning.workflow.execution.StageWorkers.preprocess", self._fake_preprocess),
+            ("video_captioning.workflow.execution.ProcessPoolExecutor", MagicMock()),
+        ):
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    # -- fakes ---------------------------------------------------------------
+
+    def _make_client(self, **kwargs: Any) -> FakeModelClient:
+        client = FakeModelClient(**kwargs)
+        self.clients.append(client)
+        return client
+
+    async def _fake_download(self, task, videos_dir, skip_download) -> Path:
+        self.downloads.append((task["task_id"], skip_download))
+        if task["task_id"] in self.fail_task_ids:
+            raise RuntimeError("simulated download failure")
+        return videos_dir / f"{task['task_id']}.mp4"
+
+    async def _fake_preprocess(self, task_id, video_path, options) -> PreprocessedVideo:
+        self.preprocess_options.append(options)
+        return _preprocessed(task_id, options.upload_mode)
+
+    # -- helpers -------------------------------------------------------------
+
+    def _write_tasks(self, path: Path, tasks: list[dict[str, Any]]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(tasks), encoding="utf-8")
+        return path
+
+    def _write_config(self, upload_mode: str, *, name: str = "pipeline.yaml", styles: str = "") -> Path:
+        tasks_path = self._write_tasks(
+            self.tmp / "in" / "tasks.json",
+            [
+                {"task_id": "v1", "video_url": "https://example.test/a.mp4", "styles": ["formal", "sarcastic"]},
+                {"task_id": "v2", "video_url": "https://example.test/b.mp4"},
+            ],
+        )
+        config_path = self.tmp / name
+        config_path.write_text(
+            f"""
+input:
+  tasks: {tasks_path}
+  videos_dir: {self.tmp / 'videos'}
+  skip_download: false
+output:
+  path: {self.tmp / 'out' / 'results.json'}
+pipeline:
+  strategy: smart
+  upload_mode: {upload_mode}
+  max_frames: 8
+vlm:
+  provider: openrouter
+  model: fake-vlm
+  prompt: detailed_chronological
+captions:
+  provider: openrouter
+  model: fake-caption
+  styles:
+    formal: {{}}
+    sarcastic:
+      model: fake-sarcastic
+      temperature: 0.4
+    humorous_tech: {{}}
+    humorous_non_tech: {{}}
+{styles}""",
+            encoding="utf-8",
+        )
+        return config_path
+
+    def _read_results(self, path: Path) -> list[dict[str, Any]]:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _vlm_client(self) -> FakeModelClient:
+        return next(c for c in self.clients if c.kwargs.get("model") == "fake-vlm")
+
+    # -- tests ---------------------------------------------------------------
+
+    def test_grid_mode_writes_results_to_configured_local_path(self) -> None:
+        main.main(config=str(self._write_config("grid")))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual([r["task_id"] for r in results], ["v1", "v2"])
+        self.assertEqual(set(results[0]), {"task_id", "captions"})
+        self.assertEqual(list(results[0]["captions"]), ["formal", "sarcastic"])
+        self.assertEqual(results[0]["captions"]["sarcastic"], "caption via fake-sarcastic")
+        # Task without explicit styles falls back to the configured style list.
+        self.assertEqual(list(results[1]["captions"]), STYLES)
+        self.assertEqual(results[1]["captions"]["formal"], "caption via fake-caption")
+
+        vlm = self._vlm_client()
+        self.assertEqual(vlm.generate_from_frame_grids.await_count, 2)
+        vlm.generate_from_individual_frames.assert_not_awaited()
+        system, user = vlm.generate_from_frame_grids.await_args.args[1:3]
+        grid_prompt = load_prompt("detailed_chronological")
+        self.assertEqual((system, user), (grid_prompt.system, grid_prompt.user))
+        self.assertTrue(all(options.upload_mode == "grid" for options in self.preprocess_options))
+        self.assertEqual(self.downloads, [("v1", False), ("v2", False)])
+
+    def test_frames_mode_uses_individual_frames_and_frames_prompt(self) -> None:
+        main.main(config=str(self._write_config("frames")))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual([r["task_id"] for r in results], ["v1", "v2"])
+        vlm = self._vlm_client()
+        self.assertEqual(vlm.generate_from_individual_frames.await_count, 2)
+        vlm.generate_from_frame_grids.assert_not_awaited()
+        frames_prompt = load_prompt("detailed_chronological_frames")
+        call = vlm.generate_from_individual_frames.await_args
+        self.assertEqual(call.args[1:3], (frames_prompt.system, frames_prompt.user))
+        self.assertEqual(call.kwargs["frame_timestamps"], [0.0, 1.0])
+        self.assertTrue(all(options.upload_mode == "frames" for options in self.preprocess_options))
+
+    def test_failed_task_yields_empty_captions_and_output_is_still_written(self) -> None:
+        self.fail_task_ids = {"v1"}
+        main.main(config=str(self._write_config("grid")))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual(results[0], {"task_id": "v1", "captions": {"formal": "", "sarcastic": ""}})
+        self.assertEqual(results[1]["task_id"], "v2")
+        self.assertTrue(all(results[1]["captions"].values()))
+
+    def test_container_paths_override_config_input_and_output(self) -> None:
+        container = self.tmp / "container"
+        container_input = self._write_tasks(
+            container / "input" / "tasks.json",
+            [{"task_id": "c1", "video_url": "https://example.test/c.mp4", "styles": ["formal"]}],
+        )
+        container_output = container / "output" / "results.json"
+        container_output.parent.mkdir(parents=True)
+        mounted_config = container / "config" / "pipeline.yaml"
+        mounted_config.parent.mkdir(parents=True)
+        mounted_config.write_text(self._write_config("frames").read_text(encoding="utf-8"), encoding="utf-8")
+
+        with (
+            patch("video_captioning.cli.CONTAINER_INPUT_PATH", container_input),
+            patch("video_captioning.cli.CONTAINER_OUTPUT_PATH", container_output),
+            patch("video_captioning.config.CONTAINER_CONFIG_PATH", mounted_config),
+        ):
+            main.main()  # default --config: mounted /config/pipeline.yaml must win
+
+        self.assertEqual(self._read_results(container_output), [
+            {"task_id": "c1", "captions": {"formal": "caption via fake-caption"}},
+        ])
+        self.assertFalse((self.tmp / "out" / "results.json").exists())
+        self.assertEqual(self._vlm_client().generate_from_individual_frames.await_count, 1)
+
+    def test_explicit_missing_config_does_not_fall_back(self) -> None:
+        with self.assertRaises(ConfigError):
+            main.main(config=str(self.tmp / "does-not-exist.yaml"))
+
+
+class ConfigPathResolutionTests(unittest.TestCase):
+    def test_default_path_uses_project_config_without_container_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "config").mkdir()
+            (root / "config" / "pipeline.yaml").write_text("{}\n", encoding="utf-8")
+            other_cwd = root / "elsewhere"
+            other_cwd.mkdir()
+            previous_cwd = os.getcwd()
+            os.chdir(other_cwd)
+            try:
+                with patch("video_captioning.config.CONTAINER_CONFIG_PATH", root / "absent.yaml"):
+                    resolved = workflow_config.resolve_config_path(
+                        None, root
+                    )
+            finally:
+                os.chdir(previous_cwd)
+        self.assertEqual(resolved, (root / "config" / "pipeline.yaml").resolve())
+
+    def test_example_config_is_valid(self) -> None:
+        cfg = load_pipeline_config(PROJECT_ROOT / "config" / "pipeline.example.yaml", project_root=PROJECT_ROOT)
+        self.assertIn(cfg.pipeline.preprocessing.upload_mode, {"grid", "frames"})
+        self.assertFalse(cfg.input.skip_download)
+        self.assertEqual(cfg.output.path, PROJECT_ROOT / "output" / "results.json")
+
+    def test_repository_configs_are_valid(self) -> None:
+        cfg = load_pipeline_config(PROJECT_ROOT / "config" / "pipeline.yaml", project_root=PROJECT_ROOT)
+        self.assertIn(cfg.pipeline.preprocessing.upload_mode, {"grid", "frames"})
+
+
+if __name__ == "__main__":
+    unittest.main()

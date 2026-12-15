@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from model_client.caption_generation import (
+from video_captioning.models.caption_generation import (
     build_caption_prompt,
     caption_temperature_for_style,
     generate_caption,

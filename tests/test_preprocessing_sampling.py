@@ -3,8 +3,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from preprocessing.preprocessing import sample_and_downscale
-from preprocessing.types import PreprocessingError, VideoMetadata
+from video_captioning.preprocessing.strategies.naive import sample_and_downscale
+from video_captioning.preprocessing.types import PreprocessingError, VideoMetadata
 
 
 class SamplingStepTests(unittest.TestCase):
@@ -35,8 +35,8 @@ class SamplingStepTests(unittest.TestCase):
 
 
 class SampleAndDownscaleTests(unittest.TestCase):
-    @patch("preprocessing.preprocessing.read_metadata")
-    @patch("preprocessing.preprocessing.cv2.VideoCapture")
+    @patch("video_captioning.preprocessing.strategies.naive.read_metadata")
+    @patch("video_captioning.preprocessing.strategies.naive.cv2.VideoCapture")
     def test_seek_path_respects_max_frames(
         self,
         video_capture: MagicMock,
@@ -65,8 +65,8 @@ class SampleAndDownscaleTests(unittest.TestCase):
         self.assertEqual(cap.set.call_count, 4)
         self.assertEqual(cap.read.call_count, 4)
 
-    @patch("preprocessing.preprocessing.read_metadata")
-    @patch("preprocessing.preprocessing.cv2.VideoCapture")
+    @patch("video_captioning.preprocessing.strategies.naive.read_metadata")
+    @patch("video_captioning.preprocessing.strategies.naive.cv2.VideoCapture")
     def test_sequential_path_when_target_fps_matches_native(
         self,
         video_capture: MagicMock,
@@ -99,8 +99,8 @@ class SampleAndDownscaleTests(unittest.TestCase):
         self.assertEqual(len(frames), 3)
         cap.set.assert_not_called()
 
-    @patch("preprocessing.preprocessing.read_metadata")
-    @patch("preprocessing.preprocessing.cv2.VideoCapture")
+    @patch("video_captioning.preprocessing.strategies.naive.read_metadata")
+    @patch("video_captioning.preprocessing.strategies.naive.cv2.VideoCapture")
     def test_raises_when_no_frames_extracted(
         self,
         video_capture: MagicMock,

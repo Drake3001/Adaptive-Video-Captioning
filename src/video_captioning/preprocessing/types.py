@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from video_captioning.preprocessing.options import UploadMode
+
+
+class PreprocessingError(Exception):
+    """Raised for any unrecoverable failure in the preprocessing stage."""
+
+
+@dataclass
+class Frame:
+    index: int            # position within the sampled sequence
+    timestamp: float      # seconds into the source video
+    image: np.ndarray     # BGR ndarray (opencv convention)
+    score: float = 0.0    # action intensity score from the detector
+
+
+@dataclass
+class VideoMetadata:
+    path: str
+    duration_sec: float
+    fps: float
+    frame_count: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class GridImage:
+    b64: str
+    frame_count: int
+    capacity: int
+    empty_cells: int
+    cols: int
+    rows: int
+    width_px: int
+    height_px: int
+
+
+@dataclass
+class PreprocessedVideo:
+    """Encoded images and selection details, safe to return from a worker process."""
+
+    upload_mode: UploadMode
+    metadata: VideoMetadata
+    sampled_count: int
+    post_pruned_count: int
+    frame_timestamps: list[float]
+    grids: list[GridImage]
+    frames_b64: list[str]
+
+    @property
+    def grids_b64(self) -> list[str]:
+        return [grid.b64 for grid in self.grids]
+
+    @property
+    def grids_meta(self) -> list[dict[str, int]]:
+        return [
+            {
+                "frame_count": grid.frame_count,
+                "cols": grid.cols,
+                "rows": grid.rows,
+                "empty_cells": grid.empty_cells,
+                "width_px": grid.width_px,
+                "height_px": grid.height_px,
+            }
+            for grid in self.grids
+        ]

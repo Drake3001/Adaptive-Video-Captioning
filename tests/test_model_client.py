@@ -3,15 +3,15 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from model_client import generate_from_frame_grids, generate_text
-from model_client.api import create_model_client
-from model_client.config import ModelConfigError, load_model_config
-from model_client.messages import (
+from video_captioning.models import generate_from_frame_grids, generate_text
+from video_captioning.models.api import create_model_client
+from video_captioning.models.config import ModelConfigError, load_model_config
+from video_captioning.models.messages import (
     build_frame_grids_context,
     build_frame_grids_messages,
     build_image_messages,
 )
-from model_client.types import ModelRequestError
+from video_captioning.models.types import ModelRequestError
 
 SAMPLE_GRIDS_META = [
     {
@@ -46,7 +46,7 @@ class ModelClientConfigTests(unittest.TestCase):
 
 
 class ModelClientRequestTests(unittest.TestCase):
-    @patch("model_client.client.OpenAI")
+    @patch("video_captioning.models.client.OpenAI")
     def test_openrouter_chat_request(self, openai_class: Mock) -> None:
         sdk_client = openai_class.return_value
         sdk_client.with_options.return_value = sdk_client
@@ -78,7 +78,7 @@ class ModelClientRequestTests(unittest.TestCase):
             stream=False,
         )
 
-    @patch("model_client.client.OpenAI")
+    @patch("video_captioning.models.client.OpenAI")
     def test_fireworks_generate_text_request(self, openai_class: Mock) -> None:
         sdk_client = openai_class.return_value
         sdk_client.with_options.return_value = sdk_client
@@ -110,7 +110,7 @@ class ModelClientRequestTests(unittest.TestCase):
             stream=False,
         )
 
-    @patch("model_client.client.OpenAI")
+    @patch("video_captioning.models.client.OpenAI")
     def test_generate_from_images_base64_builds_multimodal_messages(
         self,
         openai_class: Mock,
@@ -161,7 +161,7 @@ class ModelClientRequestTests(unittest.TestCase):
             stream=False,
         )
 
-    @patch("model_client.client.OpenAI")
+    @patch("video_captioning.models.client.OpenAI")
     def test_generate_from_frame_grids_adds_grid_instruction(
         self,
         openai_class: Mock,

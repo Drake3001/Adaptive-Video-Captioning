@@ -1,10 +1,10 @@
 import unittest
 
-from model_client.response_parsing import (
+from video_captioning.models.response_parsing import (
     format_json_for_prompt,
     parse_json_from_model_response,
 )
-from model_client.types import ModelResponseError
+from video_captioning.models.types import ModelResponseError
 
 
 class ModelResponseParsingTests(unittest.TestCase):

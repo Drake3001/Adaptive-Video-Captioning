@@ -1,7 +1,7 @@
 [project]
 name = "amd"
 version = "0.1.0"
-description = "Add your description here"
+description = "Generate styled video captions from visual analysis"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -23,10 +23,17 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["video_captioning*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"video_captioning.models.prompts" = ["video_analysis/*.md", "caption_generation/*.md"]
 
 [project.scripts]
-upload-drive = "file_io.upload_cli:cli"
-show-output = "file_io.show_output:cli"
-bench = "preprocessing.bench:cli"
-bench2 = "model_client.bench:cli"
-run = "main:cli"
+run = "video_captioning.cli:cli"
+upload-drive = "video_captioning.io.upload_cli:cli"
+show-output = "video_captioning.io.show_output:cli"
+bench-preprocessing = "video_captioning.benchmarks.preprocessing:cli"
+bench-model = "video_captioning.benchmarks.model:cli"
+bench = "video_captioning.benchmarks.preprocessing:cli"
+bench2 = "video_captioning.benchmarks.model:cli"

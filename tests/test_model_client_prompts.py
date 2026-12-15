@@ -1,6 +1,6 @@
 import unittest
 
-from model_client.prompts import list_prompt_names, load_prompt, load_prompts
+from video_captioning.models.prompts import list_prompt_names, load_prompt, load_prompts
 
 
 class PromptLoaderTests(unittest.TestCase):

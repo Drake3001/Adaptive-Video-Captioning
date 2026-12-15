@@ -4,7 +4,7 @@ from pathlib import Path
 
 import yaml
 
-from workflow.config import ConfigError, load_pipeline_config
+from video_captioning.config import ConfigError, load_pipeline_config
 
 
 class PipelineConfigTests(unittest.TestCase):
@@ -53,8 +53,8 @@ captions:
             cfg = load_pipeline_config(config_path, project_root=Path(tmpdir))
 
         self.assertTrue(cfg.input.skip_download)
-        self.assertEqual(cfg.pipeline.fps, 2.0)
-        self.assertEqual(cfg.pipeline.max_dim, 384)
+        self.assertEqual(cfg.pipeline.preprocessing.fps, 2.0)
+        self.assertEqual(cfg.pipeline.preprocessing.max_dim, 384)
         self.assertEqual(cfg.pipeline.concurrency.max_inference_workers, 4)
         self.assertEqual(cfg.vlm.prompt, "concise_factual")
         self.assertEqual(cfg.vlm.model.provider, "fireworks")
@@ -77,9 +77,9 @@ vlm:
 
             cfg = load_pipeline_config(config_path, project_root=Path(tmpdir))
 
-        self.assertEqual(cfg.pipeline.fps, 0.5)
-        self.assertEqual(cfg.pipeline.max_dim, 512)
-        self.assertEqual(cfg.pipeline.upload_mode, "grid")
+        self.assertEqual(cfg.pipeline.preprocessing.fps, 0.5)
+        self.assertEqual(cfg.pipeline.preprocessing.max_dim, 512)
+        self.assertEqual(cfg.pipeline.preprocessing.upload_mode, "grid")
         self.assertEqual(cfg.vlm.prompt, "structured_breakdown")
         self.assertIsNone(cfg.vlm.model.provider)
         self.assertIsNone(cfg.captions.styles)
@@ -186,8 +186,7 @@ vlm:
 
             cfg = load_pipeline_config(config_path, project_root=Path(tmpdir))
 
-        self.assertEqual(cfg.pipeline.upload_mode, "frames")
-        self.assertEqual(cfg.pipeline.preprocess_kwargs["upload_mode"], "frames")
+        self.assertEqual(cfg.pipeline.preprocessing.upload_mode, "frames")
 
     def test_invalid_upload_mode_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

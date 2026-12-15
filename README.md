@@ -4,7 +4,42 @@
 
 ```bash
 uv sync
+cp credentials/.env.example credentials/.env   # then fill in your own keys (git-ignored)
 ```
+
+## Running the pipeline
+
+For a first run, set `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` in
+`credentials/.env`. Choose a model that supports images and text. The example
+downloads videos from `input/tasks.json` and uses the same model for analysis
+and captioning. Model calls may incur charges.
+
+```bash
+uv run run --config config/pipeline.example.yaml
+```
+
+Running `uv run run` without arguments uses the team's local
+`config/pipeline.yaml`. It expects videos already in `videos/` for the tasks
+in `input/tasks2.json` and requires both Fireworks and OpenRouter API keys.
+
+Input is a JSON list of `{"task_id", "video_url", "styles"?}`; output is a JSON list of
+`{"task_id", "captions": {style: text}}` written to `output.path`. A failed task keeps its
+entry with empty captions. `pipeline.upload_mode` selects `grid` or `frames`.
+
+### Docker
+
+```bash
+docker build -t amd-track2 .
+docker run --rm --env-file credentials/.env \
+  -v "$PWD/input:/input:ro" -v "$PWD/output:/output" \
+  amd-track2
+# optional: add -v "$PWD/my-config:/config:ro" (directory containing pipeline.yaml)
+```
+
+The container reads `/input/tasks.json`, writes `/output/results.json` and, if mounted,
+uses `/config/pipeline.yaml` instead of the bundled example configuration. Pass keys at
+runtime (`--env-file` or `-e OPENROUTER_API_KEY -e FIREWORKS_API_KEY`); do not use
+`--build-arg`/`ENV` for secrets, as they persist in image layers.
 
 ## Output
 

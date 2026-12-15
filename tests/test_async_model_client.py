@@ -2,12 +2,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from model_client.api import create_async_model_client
-from model_client.client import AsyncModelClient
+from video_captioning.models.api import create_async_model_client
+from video_captioning.models.client import AsyncModelClient
 
 
 class AsyncModelClientTests(unittest.IsolatedAsyncioTestCase):
-    @patch("model_client.client.AsyncOpenAI")
+    @patch("video_captioning.models.client.AsyncOpenAI")
     async def test_async_chat_request(self, async_openai_class: Mock) -> None:
         sdk_client = async_openai_class.return_value
         sdk_client.with_options.return_value = sdk_client
@@ -41,7 +41,7 @@ class AsyncModelClientTests(unittest.IsolatedAsyncioTestCase):
             stream=False,
         )
 
-    @patch("model_client.client.AsyncOpenAI")
+    @patch("video_captioning.models.client.AsyncOpenAI")
     async def test_generate_from_frame_grids(self, async_openai_class: Mock) -> None:
         sdk_client = async_openai_class.return_value
         sdk_client.with_options.return_value = sdk_client

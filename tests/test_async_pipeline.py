@@ -3,16 +3,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from model_client.prompts import Prompt
-from workflow.async_pipeline import PipelineConfig, run_bench_tasks, run_workflow_tasks
+from video_captioning.models.prompts import Prompt
+from video_captioning.benchmarks.model import run_model_benchmark_tasks
+from video_captioning.preprocessing.options import PreprocessOptions, UploadMode
+from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
+from video_captioning.workflow.async_pipeline import run_workflow_tasks
+from video_captioning.workflow.execution import ConcurrencyConfig
 
 TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
 
 class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
-    @patch("workflow.async_pipeline.async_generate_caption")
-    @patch("workflow.async_pipeline._preprocess_video")
-    @patch("workflow.async_pipeline._download_video")
+    @patch("video_captioning.workflow.async_pipeline.async_generate_caption")
+    @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
+    @patch("video_captioning.workflow.execution.StageWorkers.download")
     async def test_run_workflow_tasks_preserves_task_order(
         self,
         download_video: AsyncMock,
@@ -39,7 +43,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             {"task_id": "v2", "video_url": "https://example.test/v2.mp4", "styles": ["formal"]},
         ]
 
-        with patch("workflow.async_pipeline.ProcessPoolExecutor", return_value=MagicMock()):
+        with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
             results = await run_workflow_tasks(
                 tasks,
                 vlm_client=vlm_client,
@@ -48,7 +52,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 analysis_prompt=TEST_PROMPT,
                 videos_dir=Path("videos"),
                 styles_resolver=lambda task: task["styles"],
-                config=PipelineConfig(max_preprocess_workers=1),
+                config=ConcurrencyConfig(max_preprocess_workers=1),
             )
 
         self.assertEqual([result["task_id"] for result in results], ["v1", "v2"])
@@ -59,7 +63,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         for call in async_generate_caption.await_args_list:
             self.assertIs(call.args[0], caption_client)
 
-    @patch("workflow.async_pipeline.run_bench_task")
+    @patch("video_captioning.benchmarks.model.run_model_benchmark_task")
     async def test_run_bench_tasks_runs_all_tasks(
         self,
         run_bench_task: AsyncMock,
@@ -75,21 +79,21 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             {"task_id": "v2", "video_url": "https://example.test/v2.mp4"},
         ]
 
-        with patch("workflow.async_pipeline.ProcessPoolExecutor", return_value=MagicMock()):
-            results = await run_bench_tasks(
+        with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
+            results = await run_model_benchmark_tasks(
                 tasks,
                 model_client=model_client,
                 videos_dir=Path("videos"),
                 skip_download=True,
                 prompts=[TEST_PROMPT],
                 include_responses=False,
-                preprocess_kwargs={"fps": 1.0},
+                options=PreprocessOptions(strategy="smart"),
             )
 
         self.assertEqual(len(results), 2)
         self.assertEqual(run_bench_task.await_count, 2)
 
-    @patch("workflow.async_pipeline.async_generate_caption", new_callable=AsyncMock)
+    @patch("video_captioning.workflow.async_pipeline.async_generate_caption", new_callable=AsyncMock)
     async def test_tasks_overlap_across_stages(
         self,
         async_generate_caption: AsyncMock,
@@ -124,9 +128,9 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         with (
-            patch("workflow.async_pipeline._download_video", side_effect=fake_download),
-            patch("workflow.async_pipeline._preprocess_video", side_effect=fake_preprocess),
-            patch("workflow.async_pipeline.ProcessPoolExecutor", return_value=MagicMock()),
+            patch("video_captioning.workflow.execution.StageWorkers.download", side_effect=fake_download),
+            patch("video_captioning.workflow.execution.StageWorkers.preprocess", side_effect=fake_preprocess),
+            patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()),
         ):
             await run_workflow_tasks(
                 tasks,
@@ -136,7 +140,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 analysis_prompt=TEST_PROMPT,
                 videos_dir=Path("videos"),
                 styles_resolver=lambda task: task["styles"],
-                config=PipelineConfig(max_preprocess_workers=2, max_inference_workers=2),
+                config=ConcurrencyConfig(max_preprocess_workers=2, max_inference_workers=2),
             )
 
         self.assertIn("download_start:v1", events)
@@ -151,9 +155,9 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         vlm_client.generate_from_frame_grids.assert_awaited()
         caption_client.generate_from_frame_grids.assert_not_awaited()
 
-    @patch("workflow.async_pipeline.async_generate_caption")
-    @patch("workflow.async_pipeline._preprocess_video")
-    @patch("workflow.async_pipeline._download_video")
+    @patch("video_captioning.workflow.async_pipeline.async_generate_caption")
+    @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
+    @patch("video_captioning.workflow.execution.StageWorkers.download")
     async def test_run_workflow_tasks_uses_individual_frames_when_configured(
         self,
         download_video: AsyncMock,
@@ -161,7 +165,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         async_generate_caption: AsyncMock,
     ) -> None:
         download_video.return_value = "videos/v1.mp4"
-        preprocess_video.return_value = _frames_preprocessed_payload("v1")
+        preprocess_video.return_value = _preprocessed_payload("v1", "frames")
         async_generate_caption.return_value = "caption-a"
 
         vlm_client = AsyncMock()
@@ -172,7 +176,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             {"task_id": "v1", "video_url": "https://example.test/v1.mp4", "styles": ["formal"]},
         ]
 
-        with patch("workflow.async_pipeline.ProcessPoolExecutor", return_value=MagicMock()):
+        with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
             results = await run_workflow_tasks(
                 tasks,
                 vlm_client=vlm_client,
@@ -181,7 +185,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 analysis_prompt=TEST_PROMPT,
                 videos_dir=Path("videos"),
                 styles_resolver=lambda task: task["styles"],
-                config=PipelineConfig(max_preprocess_workers=1),
+                config=ConcurrencyConfig(max_preprocess_workers=1),
             )
 
         self.assertEqual(results[0]["captions"]["formal"], "caption-a")
@@ -189,59 +193,17 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         vlm_client.generate_from_frame_grids.assert_not_awaited()
 
 
-def _preprocessed_payload(task_id: str) -> dict:
-    return {
-        "task_id": task_id,
-        "video_path": f"videos/{task_id}.mp4",
-        "metadata": {
-            "duration_sec": 6.0,
-            "fps": 25.0,
-            "frame_count": 150,
-            "width": 1920,
-            "height": 1080,
-        },
-        "grids_b64": ["grid1"],
-        "grids_meta": [
-            {
-                "frame_count": 8,
-                "cols": 4,
-                "rows": 4,
-                "empty_cells": 8,
-                "width_px": 512,
-                "height_px": 512,
-            }
-        ],
-        "sampled_count": 6,
-        "post_pruned_count": 6,
-        "frame_timestamps": [0.0],
-        "grids_count": 1,
-        "upload_mode": "grid",
-        "frames_b64": [],
-        "frames_count": 0,
-    }
-
-
-def _frames_preprocessed_payload(task_id: str) -> dict:
-    return {
-        "task_id": task_id,
-        "video_path": f"videos/{task_id}.mp4",
-        "metadata": {
-            "duration_sec": 6.0,
-            "fps": 25.0,
-            "frame_count": 150,
-            "width": 1920,
-            "height": 1080,
-        },
-        "upload_mode": "frames",
-        "frames_b64": ["frame1", "frame2"],
-        "frames_count": 2,
-        "grids_b64": [],
-        "grids_meta": [],
-        "sampled_count": 2,
-        "post_pruned_count": 2,
-        "frame_timestamps": [0.0, 1.0],
-        "grids_count": 0,
-    }
+def _preprocessed_payload(task_id: str, mode: UploadMode = "grid") -> PreprocessedVideo:
+    frames = mode == "frames"
+    return PreprocessedVideo(
+        upload_mode=mode,
+        metadata=VideoMetadata(f"videos/{task_id}.mp4", 6.0, 25.0, 150, 1920, 1080),
+        sampled_count=2 if frames else 6,
+        post_pruned_count=2 if frames else 6,
+        frame_timestamps=[0.0, 1.0] if frames else [0.0],
+        grids=[] if frames else [GridImage("grid1", 8, 16, 8, 4, 4, 512, 512)],
+        frames_b64=["frame1", "frame2"] if frames else [],
+    )
 
 
 if __name__ == "__main__":

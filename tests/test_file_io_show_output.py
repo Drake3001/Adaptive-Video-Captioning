@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from file_io.show_output import main, print_task_outputs, resolve_report_path
+from video_captioning.io.show_output import main, print_task_outputs, resolve_report_path
 
 
 class ShowOutputTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class ShowOutputTests(unittest.TestCase):
             report_path.write_text("{}", encoding="utf-8")
 
             original = Path("output") / "vlm_output"
-            with mock.patch("file_io.show_output.DEFAULT_VLM_OUTPUT_DIR", report_dir):
+            with mock.patch("video_captioning.io.show_output.DEFAULT_VLM_OUTPUT_DIR", report_dir):
                 resolved = resolve_report_path("bench_test.json")
 
             self.assertEqual(resolved, report_path)

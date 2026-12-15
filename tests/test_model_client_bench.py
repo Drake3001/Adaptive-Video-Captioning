@@ -1,20 +1,20 @@
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from model_client.bench import _write_report, main, process_task
-from model_client.config import ModelConfig
-from model_client.prompts import Prompt
-from model_client.types import ModelRequestError
+from video_captioning.benchmarks.model import _write_report, main, process_task
+from video_captioning.models.config import ModelConfig
+from video_captioning.models.prompts import Prompt
+from video_captioning.models.types import ModelRequestError
+from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
 
 TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
 
 class ModelClientBenchTests(unittest.TestCase):
-    @patch("model_client.bench.preprocess_video")
-    @patch("model_client.bench._resolve_video_path")
+    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_reports_pipeline_stages(
         self,
         resolve_video_path: Mock,
@@ -55,8 +55,8 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertIn("model_request", result["timings_s"])
         model_client.generate_from_frame_grids.assert_called_once()
 
-    @patch("model_client.bench.preprocess_video")
-    @patch("model_client.bench._resolve_video_path")
+    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_can_include_full_responses(
         self,
         resolve_video_path: Mock,
@@ -83,8 +83,8 @@ class ModelClientBenchTests(unittest.TestCase):
 
         self.assertEqual(result["outputs"][0]["response"], "full response")
 
-    @patch("model_client.bench.preprocess_video")
-    @patch("model_client.bench._resolve_video_path")
+    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_records_failure_when_model_call_fails(
         self,
         resolve_video_path: Mock,
@@ -115,8 +115,8 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertEqual(result["outputs"][0]["grids_sent"], 2)
         self.assertIn("model failed", result["outputs"][0]["error"])
 
-    @patch("model_client.bench.preprocess_video")
-    @patch("model_client.bench._resolve_video_path")
+    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_fails_each_prompt_when_no_grids(
         self,
         resolve_video_path: Mock,
@@ -154,11 +154,11 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertIn("vlm_output", str(report_path))
         self.assertTrue(report_path.name.startswith("bench_"))
 
-    @patch("model_client.bench.load_prompts")
-    @patch("model_client.bench._write_report")
-    @patch("model_client.bench.process_task")
-    @patch("model_client.bench.create_model_client")
-    @patch("model_client.bench.load_input")
+    @patch("video_captioning.benchmarks.model.load_prompts")
+    @patch("video_captioning.benchmarks.model._write_report")
+    @patch("video_captioning.benchmarks.model.process_task")
+    @patch("video_captioning.benchmarks.model.create_model_client")
+    @patch("video_captioning.benchmarks.model.load_input")
     def test_main_records_failed_tasks(
         self,
         load_input: Mock,
@@ -183,11 +183,11 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertEqual(task["task_id"], "v1")
         self.assertIn("model failed", task["error"])
 
-    @patch("model_client.bench.load_prompts")
-    @patch("model_client.bench._write_report")
-    @patch("model_client.bench.process_task")
-    @patch("model_client.bench.create_model_client")
-    @patch("model_client.bench.load_input")
+    @patch("video_captioning.benchmarks.model.load_prompts")
+    @patch("video_captioning.benchmarks.model._write_report")
+    @patch("video_captioning.benchmarks.model.process_task")
+    @patch("video_captioning.benchmarks.model.create_model_client")
+    @patch("video_captioning.benchmarks.model.load_input")
     def test_main_writes_all_tasks_when_one_fails(
         self,
         load_input: Mock,
@@ -222,18 +222,16 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertEqual(tasks[1]["status"], "failed")
         self.assertIn("model failed", tasks[1]["error"])
 
-    @patch("model_client.bench.load_prompts")
-    @patch("model_client.bench._write_report")
-    @patch("model_client.bench.asyncio.run")
-    @patch("model_client.bench._run_parallel_bench")
-    @patch("model_client.bench.create_model_client")
-    @patch("model_client.bench.load_input")
+    @patch("video_captioning.benchmarks.model.load_prompts")
+    @patch("video_captioning.benchmarks.model._write_report")
+    @patch("video_captioning.benchmarks.model._run_parallel_benchmark")
+    @patch("video_captioning.benchmarks.model.create_model_client")
+    @patch("video_captioning.benchmarks.model.load_input")
     def test_main_uses_parallel_path_by_default(
         self,
         load_input: Mock,
         create_model_client: Mock,
         run_parallel_bench: Mock,
-        asyncio_run: Mock,
         write_report: Mock,
         load_prompts: Mock,
     ) -> None:
@@ -242,7 +240,7 @@ class ModelClientBenchTests(unittest.TestCase):
         ]
         load_prompts.return_value = [TEST_PROMPT]
         create_model_client.return_value = _model_client([])
-        asyncio_run.side_effect = lambda _coro: [
+        run_parallel_bench.return_value = [
             {
                 "task_id": "v1",
                 "status": "ok",
@@ -254,7 +252,8 @@ class ModelClientBenchTests(unittest.TestCase):
 
         main(runs=1)
 
-        asyncio_run.assert_called_once()
+        run_parallel_bench.assert_awaited_once()
+        self.assertEqual(run_parallel_bench.await_args.kwargs["options"].strategy, "smart")
         report = write_report.call_args.args[1]
         self.assertFalse(report["params"]["sequential"])
         self.assertIn("parallelism", report["params"])
@@ -275,9 +274,9 @@ def _model_client(responses: list[str]) -> Mock:
     return client
 
 
-def _preprocess_result(grids_b64: list[str]) -> SimpleNamespace:
+def _preprocess_result(grids_b64: list[str]) -> PreprocessedVideo:
     grids = [
-        SimpleNamespace(
+        GridImage(
             b64=b64,
             frame_count=8,
             capacity=16,
@@ -289,8 +288,10 @@ def _preprocess_result(grids_b64: list[str]) -> SimpleNamespace:
         )
         for b64 in grids_b64
     ]
-    return SimpleNamespace(
-        metadata=SimpleNamespace(
+    return PreprocessedVideo(
+        upload_mode="grid",
+        metadata=VideoMetadata(
+            path="videos/v1.mp4",
             duration_sec=6.0,
             fps=25.0,
             frame_count=150,
@@ -300,5 +301,6 @@ def _preprocess_result(grids_b64: list[str]) -> SimpleNamespace:
         sampled_count=6,
         post_pruned_count=6,
         grids=grids,
-        grids_b64=grids_b64,
+        frame_timestamps=[0.0],
+        frames_b64=[],
     )

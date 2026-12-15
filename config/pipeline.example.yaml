@@ -1,51 +1,45 @@
-# Example pipeline configuration for main.py
-# API keys remain in credentials/.env — set provider/model here only.
+# Minimal pipeline configuration for `uv run run --config <file>`.
+# Copy to config/pipeline.yaml (or mount at /config/pipeline.yaml in Docker) and adjust.
+# API keys never go here: they come from the environment / credentials/.env
+# (OPENROUTER_API_KEY, FIREWORKS_API_KEY). Omitted keys fall back to built-in defaults.
 
 input:
-  tasks: input/tasks.json
+  tasks: input/tasks.json        # replaced by /input/tasks.json when it exists (container)
   videos_dir: videos
-  skip_download: false
+  skip_download: false           # true -> expect videos/{task_id}.<ext> to exist already
 
 output:
-  path: output/results.json
+  path: output/results.json      # replaced by /output/results.json when /output exists
 
 pipeline:
-  fps: 1.0
-  max_dim: 512
-  prune_threshold: 5.0
-  grid_cols: 4
-  grid_rows: 4
-  max_frames: 240
+  strategy: smart                # smart | naive
+  upload_mode: grid              # grid (frame grids) | frames (individual frames)
+  max_frames: 32
   concurrency:
     max_download_workers: 2
-    max_preprocess_workers: null   # null -> min(tasks, cpu_count)
+    max_preprocess_workers: null # null -> min(tasks, cpu_count)
     max_inference_workers: 3
 
 vlm:
-  provider: openrouter   # null -> env MODEL_PROVIDER
-  model: null            # null -> env OPENROUTER_MODEL / FIREWORKS_MODEL
-  temperature: 0.0
-  max_tokens: 1024
-  timeout_seconds: 60
-  prompt: detailed_chronological   # prompts/video_analysis/*.md
+  provider: openrouter           # openrouter | fireworks; null -> env MODEL_PROVIDER
+  model: null                    # null -> env OPENROUTER_MODEL / FIREWORKS_MODEL
+  max_tokens: 8192
+  prompt: detailed_chronological # prompts/video_analysis/*.md (frames mode uses *_frames variant)
 
 captions:
   provider: openrouter
   model: null
-  temperature: null      # null -> per-style default (creative styles use 1.0)
-  max_tokens: 512
-  timeout_seconds: 60
-  styles:                # null -> all caption_generation styles
+  max_tokens: 2048
+  styles:                        # null -> all caption_generation styles
     - formal
     - sarcastic
     - humorous_tech
     - humorous_non_tech
 
-# Per-style overrides: replace the list above with a mapping like this:
+# Per-style overrides: replace the list above with a mapping, e.g.
 #  styles:
-#    formal:
-#      temperature: 0.3
+#    formal: {}                  # inherit the captions block
 #    sarcastic:
-#      model: accounts/fireworks/models/creative-caption
-#      temperature: 1.0
-#    humorous_tech: {}   # inherit all defaults from captions block
+#      provider: openrouter
+#      model: YOUR_MODEL
+#      temperature: 0.4

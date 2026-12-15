@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from preprocessing.bench import _b64_sizes, main
-from preprocessing.types import PreprocessingError
+from video_captioning.benchmarks.preprocessing import _b64_sizes, main
+from video_captioning.preprocessing.types import PreprocessingError
 
 
 class PreprocessingBenchB64Tests(unittest.TestCase):
@@ -29,9 +29,9 @@ class PreprocessingBenchB64Tests(unittest.TestCase):
 
 
 class PreprocessingBenchFailureTests(unittest.TestCase):
-    @patch("preprocessing.bench._write_report")
-    @patch("preprocessing.bench.process_task")
-    @patch("preprocessing.bench.load_input")
+    @patch("video_captioning.benchmarks.preprocessing._write_report")
+    @patch("video_captioning.benchmarks.preprocessing.process_task")
+    @patch("video_captioning.benchmarks.preprocessing.load_input")
     def test_main_writes_all_tasks_when_one_fails(
         self,
         load_input: Mock,

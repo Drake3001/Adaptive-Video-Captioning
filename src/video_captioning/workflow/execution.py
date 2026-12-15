@@ -9,10 +9,10 @@ from functools import partial
 from pathlib import Path
 
 from video_captioning.io.download import resolve_video_path
-from video_captioning.io.input import VideoTask
 from video_captioning.preprocessing.api import preprocess
 from video_captioning.preprocessing.options import PreprocessOptions
 from video_captioning.preprocessing.types import PreprocessedVideo
+from video_captioning.schemas import VideoTask
 
 
 @dataclass(frozen=True)

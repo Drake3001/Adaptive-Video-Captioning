@@ -23,8 +23,8 @@ import fire
 import structlog
 
 from video_captioning.io.api import configure_logging, load_input
+from video_captioning.schemas import VideoTask, require_valid_tasks
 from video_captioning.io.download import resolve_video_path
-from video_captioning.io.input import VideoTask
 from video_captioning.models.api import create_async_model_client, create_model_client
 from video_captioning.models.client import AsyncModelClient, ModelClient
 from video_captioning.models.config import ModelConfig
@@ -140,7 +140,7 @@ def process_task(
     prompts: list[Prompt],
     include_responses: bool,
 ) -> dict:
-    task_id = task["task_id"]
+    task_id = task.task_id
     t0 = time.perf_counter()
 
     video_path = resolve_video_path(task, videos_dir, skip_download)
@@ -219,7 +219,7 @@ def process_task(
     meta = preprocessed.metadata
     return {
         "task_id": task_id,
-        "video_url": task["video_url"],
+        "video_url": task.video_url,
         "video_path": str(video_path),
         "metadata": {
             "duration_sec": meta.duration_sec,
@@ -249,11 +249,11 @@ def process_task(
 
 
 def _handle_bench_task_error(task: VideoTask, error: Exception, model_config: ModelConfig) -> dict:
-    task_id = task.get("task_id", "unknown")
+    task_id = task.task_id
     log.error("model_task_failed", task_id=task_id, error=str(error))
     return {
         "task_id": task_id,
-        "video_url": task.get("video_url"),
+        "video_url": task.video_url,
         "model": _model_info(model_config),
         "status": "failed",
         "error": str(error),
@@ -294,7 +294,7 @@ async def run_model_benchmark_task(
     workers: StageWorkers,
     options: PreprocessOptions,
 ) -> dict:
-    task_id = task["task_id"]
+    task_id = task.task_id
     t0 = time.perf_counter()
 
     video_path = await workers.download(task, videos_dir, skip_download)
@@ -351,7 +351,7 @@ async def run_model_benchmark_task(
 
     return {
         "task_id": task_id,
-        "video_url": task["video_url"],
+        "video_url": task.video_url,
         "video_path": str(video_path),
         "metadata": {
             "duration_sec": meta.duration_sec,
@@ -475,7 +475,7 @@ def main(
     tasks_path = Path(tasks)
     videos_path = Path(videos_dir)
     out_path = Path(output_dir)
-    task_list = load_input(tasks_path)
+    task_list = require_valid_tasks(load_input(tasks_path))
     prompts = load_prompts([prompt] if prompt else None)
     concurrency = ConcurrencyConfig(
         max_download_workers=max_download_workers,

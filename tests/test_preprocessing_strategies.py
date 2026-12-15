@@ -17,7 +17,7 @@ class PreprocessingStrategyTests(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.video = Path(directory) / "sample.mp4"
         self.video.touch()
-        self.metadata = VideoMetadata(str(self.video), 10.0, 4.0, 40, 16, 8)
+        self.metadata = VideoMetadata(path=str(self.video), duration_sec=10.0, fps=4.0, frame_count=40, width=16, height=8)
 
     @staticmethod
     def _image(level: int) -> np.ndarray:

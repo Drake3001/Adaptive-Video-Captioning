@@ -23,8 +23,8 @@ import fire
 import structlog
 
 from video_captioning.io.api import configure_logging, load_input
+from video_captioning.schemas import VideoTask, require_valid_tasks
 from video_captioning.io.download import resolve_video_path
-from video_captioning.io.input import VideoTask
 
 from video_captioning.preprocessing.api import preprocess
 from video_captioning.preprocessing.options import (
@@ -98,7 +98,7 @@ def process_task(
     grid_rows: int,
     max_frames: int | None,
 ) -> dict:
-    task_id = task["task_id"]
+    task_id = task.task_id
     t0 = time.perf_counter()
 
     video_path = resolve_video_path(task, videos_dir, skip_download)
@@ -124,7 +124,7 @@ def process_task(
     meta = result.metadata
     return {
         "task_id": task_id,
-        "video_url": task["video_url"],
+        "video_url": task.video_url,
         "video_path": str(video_path),
         "metadata": {
             "duration_sec": meta.duration_sec,
@@ -173,7 +173,7 @@ def main(
     videos_path = Path(videos_dir)
     out_path = Path(output_dir)
 
-    task_list = load_input(tasks_path)
+    task_list = require_valid_tasks(load_input(tasks_path))
     params = {
         "tasks": str(tasks_path),
         "videos_dir": str(videos_path),
@@ -208,8 +208,8 @@ def main(
                 )
             except (PreprocessingError, KeyError, FileNotFoundError, OSError) as exc:
                 result = {
-                    "task_id": task.get("task_id", "unknown"),
-                    "video_url": task.get("video_url"),
+                    "task_id": task.task_id,
+                    "video_url": task.video_url,
                     "status": "failed",
                     "error": str(exc),
                 }

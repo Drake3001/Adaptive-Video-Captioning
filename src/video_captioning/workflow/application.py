@@ -1,55 +1,36 @@
 """Bind the validated application settings to the caption workflow."""
 
-from collections.abc import Callable
-
-import structlog
+from collections.abc import Callable, Sequence
 
 from video_captioning.config import AppConfig, ModelStageConfig
-from video_captioning.io.input import VideoTask
 from video_captioning.models.api import create_async_model_client
 from video_captioning.models.caption_generation import list_caption_styles
 from video_captioning.models.client import AsyncModelClient
 from video_captioning.models.prompts import Prompt, load_prompt
-from video_captioning.workflow.async_pipeline import CaptionParams, CaptionResult, run_workflow_tasks
+from video_captioning.schemas import InvalidTask, VideoResult, VideoTask
+from video_captioning.workflow.async_pipeline import CaptionParams, run_workflow_tasks
 
 FRAME_PROMPT_MAP = {
     "detailed_chronological": "detailed_chronological_frames",
 }
 
-log = structlog.get_logger(__name__)
 
 def _make_styles_resolver(cfg: AppConfig) -> Callable[[VideoTask], list[str]]:
-    default_styles = cfg.captions.configured_styles()
+    default_styles = cfg.captions.configured_styles() or list_caption_styles()
 
     def _resolve_styles(task: VideoTask) -> list[str]:
-        styles = task.get("styles")
-        if styles is not None:
-            if not isinstance(styles, list) or not all(isinstance(style, str) for style in styles):
-                raise ValueError("task styles must be a list of strings")
-            return styles
-        if default_styles is not None:
-            return default_styles
-        return list_caption_styles()
+        return list(task.styles) if task.styles is not None else list(default_styles)
 
     return _resolve_styles
 
 
-def _empty_captions(task: VideoTask, cfg: AppConfig) -> dict[str, str]:
-    resolver = _make_styles_resolver(cfg)
-    try:
-        styles = resolver(task)
-    except ValueError:
-        styles = cfg.captions.configured_styles() or list_caption_styles()
-    return {style: "" for style in styles}
-
-
 def _caption_params_for_style(cfg: AppConfig, style: str) -> CaptionParams:
     model_cfg = cfg.captions.model_for_style(style)
-    return {
-        "temperature": model_cfg.temperature,
-        "max_tokens": model_cfg.max_tokens,
-        "timeout_seconds": model_cfg.timeout_seconds,
-    }
+    return CaptionParams(
+        temperature=model_cfg.temperature,
+        max_tokens=model_cfg.max_tokens,
+        timeout_seconds=model_cfg.timeout_seconds,
+    )
 
 
 def _build_caption_clients(cfg: AppConfig) -> dict[str, AsyncModelClient]:
@@ -87,29 +68,32 @@ def _resolve_analysis_prompt(cfg: AppConfig) -> Prompt:
     return load_prompt(prompt_name)
 
 
-async def caption_videos(cfg: AppConfig, tasks: list[VideoTask]) -> list[CaptionResult]:
-    vlm_client = _create_stage_client(cfg.vlm.model)
-    caption_clients = _build_caption_clients(cfg)
-    analysis_prompt = _resolve_analysis_prompt(cfg)
+async def caption_videos(
+    cfg: AppConfig, tasks: Sequence[VideoTask | InvalidTask]
+) -> list[VideoResult]:
+    """Caption every task; invalid input records become ``failed`` results in place."""
+    resolve_styles = _make_styles_resolver(cfg)
+    valid = [task for task in tasks if isinstance(task, VideoTask)]
 
-    def on_error(task: VideoTask, error: Exception) -> CaptionResult:
-        task_id = task.get("task_id", "unknown")
-        log.error("workflow_task_failed", task_id=task_id, error=str(error))
-        return {
-            "task_id": task_id,
-            "captions": _empty_captions(task, cfg),
-        }
+    processed: list[VideoResult] = []
+    if valid:
+        processed = await run_workflow_tasks(
+            valid,
+            vlm_client=_create_stage_client(cfg.vlm.model),
+            caption_clients=_build_caption_clients(cfg),
+            caption_params_for_style=lambda style: _caption_params_for_style(cfg, style),
+            analysis_prompt=_resolve_analysis_prompt(cfg),
+            videos_dir=cfg.input.videos_dir,
+            styles_resolver=resolve_styles,
+            config=cfg.pipeline.concurrency,
+            options=cfg.pipeline.preprocessing,
+            skip_download=cfg.input.skip_download,
+        )
 
-    return await run_workflow_tasks(
-        tasks,
-        vlm_client=vlm_client,
-        caption_clients=caption_clients,
-        caption_params_for_style=lambda style: _caption_params_for_style(cfg, style),
-        analysis_prompt=analysis_prompt,
-        videos_dir=cfg.input.videos_dir,
-        styles_resolver=_make_styles_resolver(cfg),
-        config=cfg.pipeline.concurrency,
-        options=cfg.pipeline.preprocessing,
-        skip_download=cfg.input.skip_download,
-        on_error=on_error,
-    )
+    results = iter(processed)
+    return [
+        next(results)
+        if isinstance(task, VideoTask)
+        else VideoResult.failure(task.task_id, f"Invalid task: {task.error}")
+        for task in tasks
+    ]

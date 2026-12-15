@@ -4,7 +4,7 @@ from urllib.request import urlopen
 
 import structlog
 
-from video_captioning.io.input import VideoTask
+from video_captioning.schemas import VideoTask
 
 log = structlog.get_logger(__name__)
 
@@ -38,7 +38,7 @@ def download_for_task(
 
 
 def resolve_video_path(task: VideoTask, videos_dir: Path, skip_download: bool) -> Path:
-    task_id, url = task["task_id"], task["video_url"]
+    task_id, url = task.task_id, task.video_url
     if not skip_download:
         return download_for_task(task_id, url, videos_dir)
 

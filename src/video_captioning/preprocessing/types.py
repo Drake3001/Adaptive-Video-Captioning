@@ -5,6 +5,15 @@ from dataclasses import dataclass
 import numpy as np
 
 from video_captioning.preprocessing.options import UploadMode
+from video_captioning.schemas import VideoMetadata
+
+__all__ = [
+    "Frame",
+    "GridImage",
+    "PreprocessedVideo",
+    "PreprocessingError",
+    "VideoMetadata",
+]
 
 
 class PreprocessingError(Exception):
@@ -17,16 +26,6 @@ class Frame:
     timestamp: float      # seconds into the source video
     image: np.ndarray     # BGR ndarray (opencv convention)
     score: float = 0.0    # action intensity score from the detector
-
-
-@dataclass
-class VideoMetadata:
-    path: str
-    duration_sec: float
-    fps: float
-    frame_count: int
-    width: int
-    height: int
 
 
 @dataclass(frozen=True)

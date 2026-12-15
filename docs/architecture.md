@@ -16,11 +16,12 @@ flowchart TD
     SMART --> IMAGES
     PROMPTS["Packaged Markdown prompts"] --> VLM["VLM: structured visual analysis"]
     IMAGES --> VLM
-    VLM --> PARSE["Parse analysis JSON"]
+    VLM --> PARSE["Parse and validate analysis JSON (per-prompt schema)"]
     PARSE --> CAPTIONS["Text model: one request per style"]
     PROMPTS --> CAPTIONS
-    CAPTIONS --> JOIN["Collect entries in input order"]
-    ERROR["Per-task failure: empty captions"] --> JOIN
+    CAPTIONS --> JOIN["Collect VideoResult entries in input order"]
+    INVALID["Invalid task record: failed result, no download"] --> JOIN
+    ERROR["Per-task failure: failed result"] --> JOIN
     JOIN --> OUTPUT["Results JSON"]
 ```
 
@@ -31,6 +32,7 @@ All implementation code is in `src/video_captioning/`.
 | Module | Responsibility |
 |--------|----------------|
 | `cli.py`, `__main__.py` | Entry points, local/container path precedence, reading tasks and writing results |
+| `schemas/` | Pydantic contracts at the boundaries: `VideoTask`, `VideoMetadata`, per-prompt analysis models, `VideoResult`/`CaptionResult`; depends only on pydantic |
 | `config.py` | YAML defaults, validation, model overrides and path resolution |
 | `io/` | JSON input and output, video download and local lookup, report viewer and optional Drive upload |
 | `preprocessing/` | Typed options and result, selection of `naive` or `smart`, shared image encoding |
@@ -43,7 +45,8 @@ All implementation code is in `src/video_captioning/`.
 ## Data flow
 
 1. The input file contains a JSON array of task objects with `task_id`,
-   `video_url` and optional `styles`. The video is downloaded or resolved to
+   `video_url` and optional `styles`, validated as `VideoTask`. Invalid records
+   become `failed` results in place and are never downloaded. The video is downloaded or resolved to
    an existing file in `videos_dir`. Its local name is the task ID plus the
    lowercased URL path extension, or `.mp4` if no extension is present.
 2. `naive` samples at a target rate and prunes visually similar frames.
@@ -53,11 +56,16 @@ All implementation code is in `src/video_captioning/`.
    grids with grid metadata or one base64 JPEG per selected frame.
 3. The workflow sends grids with layout metadata or individual frames with
    timestamps. It parses the VLM response as JSON (including supported
-   fenced responses). In `frames` mode the default analysis prompt is
-   switched to `detailed_chronological_frames`.
-4. Caption requests use the same parsed analysis and a separate prompt for
-   each selected style. The task result contains only `task_id` and the
-   `captions` mapping. The CLI writes all results to the configured path.
+   fenced responses) and validates it against the schema of the analysis
+   prompt (`detailed_chronological[_frames]`, `concise_factual`,
+   `structured_breakdown`; any JSON object for unregistered prompts). In
+   `frames` mode the default analysis prompt is switched to
+   `detailed_chronological_frames`.
+4. Caption requests use the same validated analysis and a separate prompt for
+   each selected style. The task result is a `VideoResult` with `task_id`,
+   `status` (`success`/`partial`/`failed`) and one `CaptionResult` per style
+   carrying either `text` or `error`. The CLI writes all results to the
+   configured path.
 
 ## Concurrency and errors
 
@@ -70,9 +78,12 @@ All implementation code is in `src/video_captioning/`.
   the same time. One task's caption styles can also run concurrently after
   its VLM analysis is ready. Results are collected in input order.
 - Invalid configuration, unreadable input or failure to initialize a model
-  client stops the run before per-task processing. A failure during an
-  individual task is logged and gives that task an entry with empty captions,
-  even if other styles had succeeded; other tasks can still finish. Failure
+  client stops the run before per-task processing. A failing caption request
+  only marks its own style with `error` (task `partial`). A failure in
+  download, preprocessing, the VLM call or analysis validation marks the task
+  `failed` with the error on every requested style; other tasks still finish.
+  Styles without a configured caption client fail individually, and a task
+  whose styles are all unknown fails before download. Failure
   to write the final JSON is reported as a command failure.
 - The CLI does not write intermediate analyses or images and does not
   checkpoint in-progress tasks. Drive upload is a separate command.

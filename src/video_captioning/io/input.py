@@ -1,20 +1,19 @@
 import json
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
 
 import structlog
+
+from video_captioning.schemas import InvalidTask, VideoTask, parse_tasks
 
 log = structlog.get_logger(__name__)
 
 
-class VideoTask(TypedDict):
-    task_id: str
-    video_url: str
-    styles: NotRequired[list[str]]
+def read_input(file_path: str | Path) -> list[VideoTask | InvalidTask]:
+    """Read and validate a JSON list of tasks.
 
-
-def read_input(file_path: str | Path) -> list[VideoTask]:
-    """Read a JSON file and return its contents as a list of dictionaries."""
+    Invalid records are returned as :class:`InvalidTask` at their position, so one bad
+    record does not abort the batch. A missing file or a non-list document raises.
+    """
     path = Path(file_path)
     log.info("reading_input", path=str(path))
 
@@ -25,15 +24,10 @@ def read_input(file_path: str | Path) -> list[VideoTask]:
     with path.open(encoding="utf-8") as f:
         data = json.load(f)
 
-    if not isinstance(data, list):
-        log.error("invalid_input_format", expected="list", got=type(data).__name__)
-        raise ValueError("Input JSON must be a list of dictionaries")
+    tasks = parse_tasks(data)
+    for entry in tasks:
+        if isinstance(entry, InvalidTask):
+            log.error("invalid_task", index=entry.index, task_id=entry.task_id, error=entry.error)
 
-    for index, item in enumerate(data):
-        if not isinstance(item, dict):
-            log.error("invalid_item_format", index=index, expected="dict", got=type(item).__name__)
-            raise ValueError(f"Item at index {index} must be a dictionary")
-
-    log.info("input_loaded", count=len(data))
-    # Keep field-level failures isolated to the task that uses the record.
-    return cast(list[VideoTask], data)
+    log.info("input_loaded", count=len(tasks))
+    return tasks

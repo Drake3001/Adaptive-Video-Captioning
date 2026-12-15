@@ -5,8 +5,9 @@ import structlog
 
 from video_captioning.io.download import download_for_task, download_video, expected_video_path
 from video_captioning.io.drive_upload import upload_outputs
-from video_captioning.io.input import VideoTask, read_input
+from video_captioning.io.input import read_input
 from video_captioning.io.output import resolve_output_dir, write_output
+from video_captioning.schemas import InvalidTask, VideoTask
 
 
 def configure_logging() -> None:
@@ -25,8 +26,8 @@ def configure_logging() -> None:
     )
 
 
-def load_input(file_path: str | Path) -> list[VideoTask]:
-    """Load tasks from a JSON input file."""
+def load_input(file_path: str | Path) -> list[VideoTask | InvalidTask]:
+    """Load and validate tasks from a JSON input file."""
     return read_input(file_path)
 
 

@@ -8,6 +8,7 @@ from video_captioning.models.config import ModelConfig
 from video_captioning.models.prompts import Prompt
 from video_captioning.models.types import ModelRequestError
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
+from video_captioning.schemas import VideoTask
 
 TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
@@ -26,7 +27,7 @@ class ModelClientBenchTests(unittest.TestCase):
         model_client = _model_client(["first response"])
 
         result = process_task(
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
             model_client,
             Path("videos"),
             True,
@@ -67,7 +68,7 @@ class ModelClientBenchTests(unittest.TestCase):
         model_client = _model_client(["full response"])
 
         result = process_task(
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
             model_client,
             Path("videos"),
             True,
@@ -95,7 +96,7 @@ class ModelClientBenchTests(unittest.TestCase):
         model_client = _model_client([ModelRequestError("model failed")])
 
         result = process_task(
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
             model_client,
             Path("videos"),
             True,
@@ -127,7 +128,7 @@ class ModelClientBenchTests(unittest.TestCase):
         model_client = _model_client([])
 
         result = process_task(
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
             model_client,
             Path("videos"),
             True,
@@ -168,7 +169,7 @@ class ModelClientBenchTests(unittest.TestCase):
         load_prompts: Mock,
     ) -> None:
         load_input.return_value = [
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
         ]
         load_prompts.return_value = [TEST_PROMPT]
         create_model_client.return_value = _model_client([])
@@ -197,8 +198,8 @@ class ModelClientBenchTests(unittest.TestCase):
         load_prompts: Mock,
     ) -> None:
         load_input.return_value = [
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
-            {"task_id": "v2", "video_url": "https://example.test/v2.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
+            VideoTask(task_id="v2", video_url="https://example.test/v2.mp4"),
         ]
         load_prompts.return_value = [TEST_PROMPT]
         create_model_client.return_value = _model_client([])
@@ -236,7 +237,7 @@ class ModelClientBenchTests(unittest.TestCase):
         load_prompts: Mock,
     ) -> None:
         load_input.return_value = [
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
         ]
         load_prompts.return_value = [TEST_PROMPT]
         create_model_client.return_value = _model_client([])

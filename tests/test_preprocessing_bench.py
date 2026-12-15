@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from video_captioning.benchmarks.preprocessing import _b64_sizes, main
 from video_captioning.preprocessing.types import PreprocessingError
+from video_captioning.schemas import VideoTask
 
 
 class PreprocessingBenchB64Tests(unittest.TestCase):
@@ -39,8 +40,8 @@ class PreprocessingBenchFailureTests(unittest.TestCase):
         write_report: Mock,
     ) -> None:
         load_input.return_value = [
-            {"task_id": "v1", "video_url": "https://example.test/v1.mp4"},
-            {"task_id": "v2", "video_url": "https://example.test/v2.mp4"},
+            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
+            VideoTask(task_id="v2", video_url="https://example.test/v2.mp4"),
         ]
         process_task_mock.side_effect = [
             {

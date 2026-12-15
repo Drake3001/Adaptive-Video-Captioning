@@ -9,6 +9,7 @@ import structlog
 from video_captioning.config import load_pipeline_config
 from video_captioning.io.api import configure_logging, load_input
 from video_captioning.io.output import write_json
+from video_captioning.schemas import dump_results
 from video_captioning.workflow.application import caption_videos
 
 log = structlog.get_logger(__name__)
@@ -38,8 +39,14 @@ def main(config: str | None = None) -> None:
 
     tasks = load_input(tasks_path)
     results = asyncio.run(caption_videos(cfg, tasks))
-    write_json(results, output_path)
-    log.info("workflow_complete", task_count=len(results), output_path=str(output_path))
+    write_json(dump_results(results), output_path)
+    log.info(
+        "workflow_complete",
+        task_count=len(results),
+        failed=sum(result.status == "failed" for result in results),
+        partial=sum(result.status == "partial" for result in results),
+        output_path=str(output_path),
+    )
 
 
 def cli() -> None:

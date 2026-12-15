@@ -41,9 +41,25 @@ The input is a JSON array, for example:
 [{"task_id": "demo", "video_url": "https://example.com/demo.mp4", "styles": ["formal"]}]
 ```
 
-`styles` is optional. The result is a JSON array in input order, with records
-such as `{"task_id": "demo", "captions": {"formal": "A demo of the application."}}`.
-A failed task keeps its entry with empty strings for its caption styles.
+`styles` is optional. Tasks are validated before any download or model call:
+`task_id` may only contain letters, digits, `.`, `_` and `-` (it becomes a file
+name), `video_url` must be an absolute http(s) URL and `styles`, when given, a
+non-empty list without duplicates. An invalid record does not stop the batch.
+
+The result is a JSON array in input order:
+
+```json
+[
+  {"task_id": "demo", "status": "partial", "captions": [
+    {"style": "formal", "text": "A demo of the application."},
+    {"style": "sarcastic", "error": "ModelRequestError: ..."}
+  ]},
+  {"task_id": "bad", "status": "failed", "captions": [], "error": "Invalid task: video_url: ..."}
+]
+```
+
+`status` is `success` (every style has `text`), `partial` (some styles have
+`error`) or `failed` (no caption; the task-level `error` explains why).
 Choose `pipeline.upload_mode: grid` for JPEG contact sheets or `frames` for
 individual JPEGs.
 

@@ -2,51 +2,62 @@
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
 
 import structlog
 
-from video_captioning.io.input import VideoTask
 from video_captioning.models.caption_generation import async_generate_caption
 from video_captioning.models.client import AsyncModelClient
 from video_captioning.models.prompts import Prompt
 from video_captioning.models.response_parsing import parse_json_from_model_response
-from video_captioning.models.types import ModelRequestError
 from video_captioning.preprocessing.options import PreprocessOptions
+from video_captioning.schemas import CaptionResult, VideoResult, VideoTask, validate_analysis
 from video_captioning.workflow.execution import ConcurrencyConfig, StageWorkers, run_ordered_tasks
 
 log = structlog.get_logger(__name__)
 
 
-class CaptionResult(TypedDict):
-    task_id: str
-    captions: dict[str, str]
+@dataclass(frozen=True)
+class CaptionParams:
+    """Generation overrides for one caption style; ``None`` keeps the client default."""
+
+    temperature: float | None = None
+    max_tokens: int | None = None
+    timeout_seconds: float | None = None
 
 
-class CaptionParams(TypedDict, total=False):
-    temperature: float | None
-    max_tokens: int | None
-    timeout_seconds: float | None
+def describe_error(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
 
 
 async def run_workflow_task(
     task: VideoTask,
     *,
     vlm_client: AsyncModelClient,
-    caption_clients: dict[str, AsyncModelClient],
+    caption_clients: Mapping[str, AsyncModelClient],
     caption_params_for_style: Callable[[str], CaptionParams],
     analysis_prompt: Prompt,
     videos_dir: Path,
-    styles: list[str],
+    styles: Sequence[str],
     workers: StageWorkers,
     options: PreprocessOptions,
     skip_download: bool = False,
-) -> CaptionResult:
-    task_id = task["task_id"]
-    t0 = time.perf_counter()
+) -> VideoResult:
+    """Analyse one video and caption it in every requested style.
 
+    Styles without a configured client fail individually, before any download or
+    model call. A failing caption request only fails its own style.
+    """
+    task_id = task.task_id
+    unknown = {style for style in styles if style not in caption_clients}
+    if len(unknown) == len(styles):
+        return VideoResult.failure(
+            task_id, f"No caption client configured for styles: {', '.join(styles)}", styles
+        )
+
+    t0 = time.perf_counter()
     video_path = await workers.download(task, videos_dir, skip_download)
     t1 = time.perf_counter()
 
@@ -68,34 +79,38 @@ async def run_workflow_task(
                 analysis_prompt.user,
                 grids_meta=preprocessed.grids_meta,
             )
-    analysis = parse_json_from_model_response(vlm_response)
+    analysis = validate_analysis(analysis_prompt.name, parse_json_from_model_response(vlm_response))
+    analysis_json = analysis.model_dump(mode="json")
     t3 = time.perf_counter()
 
-    async def _caption(style: str) -> tuple[str, str]:
-        client = caption_clients.get(style)
-        if client is None:
-            raise ModelRequestError(f"No caption client configured for style '{style}'")
+    async def _caption(style: str) -> CaptionResult:
+        if style in unknown:
+            return CaptionResult(style=style, error=f"No caption client configured for style '{style}'")
         params = caption_params_for_style(style)
-        async with workers.inference_slots:
-            text = await async_generate_caption(
-                client,
-                analysis,
-                style,
-                temperature=params.get("temperature"),
-                max_tokens=params.get("max_tokens"),
-                timeout_seconds=params.get("timeout_seconds"),
-            )
-        return style, text
+        try:
+            async with workers.inference_slots:
+                text = await async_generate_caption(
+                    caption_clients[style],
+                    analysis_json,
+                    style,
+                    temperature=params.temperature,
+                    max_tokens=params.max_tokens,
+                    timeout_seconds=params.timeout_seconds,
+                )
+        except Exception as error:
+            log.error("caption_failed", task_id=task_id, style=style, error=describe_error(error))
+            return CaptionResult(style=style, error=describe_error(error))
+        return CaptionResult(style=style, text=text)
 
-    caption_pairs = await asyncio.gather(*[_caption(style) for style in styles])
-    captions = dict(caption_pairs)
+    captions = await asyncio.gather(*(_caption(style) for style in styles))
     t4 = time.perf_counter()
 
+    result = VideoResult.from_captions(task_id, captions)
     key_seconds = sorted(round(t, 1) for t in preprocessed.frame_timestamps)
-
     log.info(
         "workflow_task_complete",
         task_id=task_id,
+        status=result.status,
         resolve_video_s=round(t1 - t0, 4),
         preprocess_s=round(t2 - t1, 4),
         vlm_s=round(t3 - t2, 4),
@@ -104,15 +119,14 @@ async def run_workflow_task(
         key_seconds=key_seconds,
         key_frame_count=len(key_seconds),
     )
-
-    return {"task_id": task_id, "captions": captions}
+    return result
 
 
 async def run_workflow_tasks(
-    tasks: list[VideoTask],
+    tasks: Sequence[VideoTask],
     *,
     vlm_client: AsyncModelClient,
-    caption_clients: dict[str, AsyncModelClient],
+    caption_clients: Mapping[str, AsyncModelClient],
     caption_params_for_style: Callable[[str], CaptionParams],
     analysis_prompt: Prompt,
     videos_dir: Path,
@@ -120,9 +134,19 @@ async def run_workflow_tasks(
     config: ConcurrencyConfig = ConcurrencyConfig(),
     options: PreprocessOptions = PreprocessOptions(strategy="smart", max_frames=32),
     skip_download: bool = False,
-    on_error: Callable[[VideoTask, Exception], CaptionResult] | None = None,
-) -> list[CaptionResult]:
-    async def run_one(task: VideoTask, workers: StageWorkers) -> CaptionResult:
+    on_error: Callable[[VideoTask, Exception], VideoResult] | None = None,
+) -> list[VideoResult]:
+    """Run all tasks concurrently; results keep the input order.
+
+    A task-level exception is turned into a result by ``on_error`` (by default a
+    ``failed`` result for every resolved style), so one task cannot abort the batch.
+    """
+
+    def default_on_error(task: VideoTask, error: Exception) -> VideoResult:
+        log.error("workflow_task_failed", task_id=task.task_id, error=describe_error(error))
+        return VideoResult.failure(task.task_id, describe_error(error), styles_resolver(task))
+
+    async def run_one(task: VideoTask, workers: StageWorkers) -> VideoResult:
         return await run_workflow_task(
             task,
             vlm_client=vlm_client,
@@ -136,4 +160,4 @@ async def run_workflow_tasks(
             skip_download=skip_download,
         )
 
-    return await run_ordered_tasks(tasks, config, run_one, on_error)
+    return await run_ordered_tasks(list(tasks), config, run_one, on_error or default_on_error)

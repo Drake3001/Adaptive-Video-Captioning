@@ -24,19 +24,34 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 STYLES = ["formal", "sarcastic", "humorous_tech", "humorous_non_tech"]
 
+CHRONOLOGICAL_JSON = json.dumps({
+    "global_scene_setting": "A kitchen",
+    "global_camera": "Static shot",
+    "events": [{"order": 1, "key_actions": ["chef chops onions"], "camera_changes": "none"}],
+    "grid_artifacts_ignored": True,
+})
+
+
+def _captions(result: dict[str, Any]) -> dict[str, str | None]:
+    return {caption["style"]: caption.get("text") for caption in result["captions"]}
+
 
 class FakeModelClient:
     """Stands in for AsyncModelClient; records calls, never touches the network."""
 
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
-        self.generate_from_frame_grids = AsyncMock(return_value='{"summary": "grid analysis"}')
+        self.generate_from_frame_grids = AsyncMock(return_value=CHRONOLOGICAL_JSON)
         self.generate_from_individual_frames = AsyncMock(
-            return_value='```json\n{"summary": "frame analysis"}\n```'
+            return_value=f"```json\n{CHRONOLOGICAL_JSON}\n```"
         )
         self.generate_text = AsyncMock(side_effect=self._caption)
+        self.caption_prompts: list[str] = []
 
     async def _caption(self, system: str, user: str, **_kwargs: Any) -> str:
+        self.caption_prompts.append(user)
+        if self.kwargs.get("model") == "broken-model":
+            raise RuntimeError("caption backend down")
         return f"caption via {self.kwargs.get('model')}"
 
 
@@ -44,7 +59,7 @@ def _preprocessed(task_id: str, upload_mode: UploadMode) -> PreprocessedVideo:
     frames = upload_mode == "frames"
     return PreprocessedVideo(
         upload_mode=upload_mode,
-        metadata=VideoMetadata(f"videos/{task_id}.mp4", 2.0, 1.0, 2, 64, 64),
+        metadata=VideoMetadata(path=f"videos/{task_id}.mp4", duration_sec=2.0, fps=1.0, frame_count=2, width=64, height=64),
         sampled_count=2,
         post_pruned_count=2,
         frame_timestamps=[0.0, 1.0],
@@ -89,10 +104,10 @@ class MainEntrypointTests(unittest.TestCase):
         return client
 
     async def _fake_download(self, task, videos_dir, skip_download) -> Path:
-        self.downloads.append((task["task_id"], skip_download))
-        if task["task_id"] in self.fail_task_ids:
+        self.downloads.append((task.task_id, skip_download))
+        if task.task_id in self.fail_task_ids:
             raise RuntimeError("simulated download failure")
-        return videos_dir / f"{task['task_id']}.mp4"
+        return videos_dir / f"{task.task_id}.mp4"
 
     async def _fake_preprocess(self, task_id, video_path, options) -> PreprocessedVideo:
         self.preprocess_options.append(options)
@@ -105,10 +120,18 @@ class MainEntrypointTests(unittest.TestCase):
         path.write_text(json.dumps(tasks), encoding="utf-8")
         return path
 
-    def _write_config(self, upload_mode: str, *, name: str = "pipeline.yaml", styles: str = "") -> Path:
+    def _write_config(
+        self,
+        upload_mode: str,
+        *,
+        name: str = "pipeline.yaml",
+        sarcastic_model: str = "fake-sarcastic",
+        tasks: list[dict[str, Any]] | None = None,
+    ) -> Path:
         tasks_path = self._write_tasks(
             self.tmp / "in" / "tasks.json",
-            [
+            tasks
+            or [
                 {"task_id": "v1", "video_url": "https://example.test/a.mp4", "styles": ["formal", "sarcastic"]},
                 {"task_id": "v2", "video_url": "https://example.test/b.mp4"},
             ],
@@ -136,11 +159,11 @@ captions:
   styles:
     formal: {{}}
     sarcastic:
-      model: fake-sarcastic
+      model: {sarcastic_model}
       temperature: 0.4
     humorous_tech: {{}}
     humorous_non_tech: {{}}
-{styles}""",
+""",
             encoding="utf-8",
         )
         return config_path
@@ -158,12 +181,20 @@ captions:
 
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual([r["task_id"] for r in results], ["v1", "v2"])
-        self.assertEqual(set(results[0]), {"task_id", "captions"})
-        self.assertEqual(list(results[0]["captions"]), ["formal", "sarcastic"])
-        self.assertEqual(results[0]["captions"]["sarcastic"], "caption via fake-sarcastic")
+        self.assertEqual(results[0], {
+            "task_id": "v1",
+            "status": "success",
+            "captions": [
+                {"style": "formal", "text": "caption via fake-caption"},
+                {"style": "sarcastic", "text": "caption via fake-sarcastic"},
+            ],
+        })
         # Task without explicit styles falls back to the configured style list.
-        self.assertEqual(list(results[1]["captions"]), STYLES)
-        self.assertEqual(results[1]["captions"]["formal"], "caption via fake-caption")
+        self.assertEqual(list(_captions(results[1])), STYLES)
+        self.assertEqual(results[1]["status"], "success")
+        # The validated analysis (not the raw text) is what reaches the caption prompt.
+        caption_client = next(c for c in self.clients if c.kwargs.get("model") == "fake-caption")
+        self.assertIn('"global_scene_setting": "A kitchen"', caption_client.caption_prompts[0])
 
         vlm = self._vlm_client()
         self.assertEqual(vlm.generate_from_frame_grids.await_count, 2)
@@ -179,6 +210,7 @@ captions:
 
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual([r["task_id"] for r in results], ["v1", "v2"])
+        self.assertEqual([r["status"] for r in results], ["success", "success"])
         vlm = self._vlm_client()
         self.assertEqual(vlm.generate_from_individual_frames.await_count, 2)
         vlm.generate_from_frame_grids.assert_not_awaited()
@@ -188,14 +220,73 @@ captions:
         self.assertEqual(call.kwargs["frame_timestamps"], [0.0, 1.0])
         self.assertTrue(all(options.upload_mode == "frames" for options in self.preprocess_options))
 
-    def test_failed_task_yields_empty_captions_and_output_is_still_written(self) -> None:
+    def test_failed_task_is_isolated_and_output_is_still_written(self) -> None:
         self.fail_task_ids = {"v1"}
         main.main(config=str(self._write_config("grid")))
 
         results = self._read_results(self.tmp / "out" / "results.json")
-        self.assertEqual(results[0], {"task_id": "v1", "captions": {"formal": "", "sarcastic": ""}})
+        error = "RuntimeError: simulated download failure"
+        self.assertEqual(results[0], {
+            "task_id": "v1",
+            "status": "failed",
+            "captions": [
+                {"style": "formal", "error": error},
+                {"style": "sarcastic", "error": error},
+            ],
+            "error": error,
+        })
         self.assertEqual(results[1]["task_id"], "v2")
-        self.assertTrue(all(results[1]["captions"].values()))
+        self.assertEqual(results[1]["status"], "success")
+        self.assertTrue(all(_captions(results[1]).values()))
+
+    def test_single_style_failure_keeps_other_captions(self) -> None:
+        main.main(config=str(self._write_config("grid", sarcastic_model="broken-model")))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual(results[0], {
+            "task_id": "v1",
+            "status": "partial",
+            "captions": [
+                {"style": "formal", "text": "caption via fake-caption"},
+                {"style": "sarcastic", "error": "RuntimeError: caption backend down"},
+            ],
+        })
+        self.assertEqual(results[1]["status"], "partial")
+
+    def test_analysis_not_matching_prompt_schema_fails_task_before_captions(self) -> None:
+        config_path = self._write_config("grid")
+        with patch.object(FakeModelClient, "__init__", _init_with_vlm_response('{"summary": "wrong shape"}')):
+            main.main(config=str(config_path))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual([r["status"] for r in results], ["failed", "failed"])
+        self.assertIn("ChronologicalAnalysis", results[0]["error"])
+        self.assertTrue(all(c.generate_text.await_count == 0 for c in self.clients))
+
+    def test_invalid_records_fail_in_place_without_downloads(self) -> None:
+        config_path = self._write_config(
+            "grid",
+            tasks=[
+                {"task_id": "../escape", "video_url": "https://example.test/a.mp4"},
+                {"task_id": "ok1", "video_url": "https://example.test/b.mp4", "styles": ["formal"]},
+                {"task_id": "bad-url", "video_url": "ftp://example.test/c.mp4"},
+                {"task_id": "nostyle", "video_url": "https://example.test/d.mp4", "styles": ["no_such_style"]},
+                "not an object",
+            ],
+        )
+        main.main(config=str(config_path))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual(
+            [(r["task_id"], r["status"]) for r in results],
+            [("../escape", "failed"), ("ok1", "success"), ("bad-url", "failed"),
+             ("nostyle", "failed"), ("#4", "failed")],
+        )
+        self.assertIn("task_id", results[0]["error"])
+        self.assertIn("video_url", results[2]["error"])
+        self.assertEqual(results[3]["captions"][0]["style"], "no_such_style")
+        # Only the valid task with a known style reached the download stage.
+        self.assertEqual(self.downloads, [("ok1", False)])
 
     def test_container_paths_override_config_input_and_output(self) -> None:
         container = self.tmp / "container"
@@ -217,7 +308,11 @@ captions:
             main.main()  # default --config: mounted /config/pipeline.yaml must win
 
         self.assertEqual(self._read_results(container_output), [
-            {"task_id": "c1", "captions": {"formal": "caption via fake-caption"}},
+            {
+                "task_id": "c1",
+                "status": "success",
+                "captions": [{"style": "formal", "text": "caption via fake-caption"}],
+            },
         ])
         self.assertFalse((self.tmp / "out" / "results.json").exists())
         self.assertEqual(self._vlm_client().generate_from_individual_frames.await_count, 1)
@@ -238,6 +333,16 @@ captions:
         ):
             main.main(config="config/pipeline.yaml")
         self.assertEqual(self._vlm_client().generate_from_frame_grids.await_count, 2)
+
+
+def _init_with_vlm_response(response: str):
+    original_init = FakeModelClient.__init__
+
+    def init(self: FakeModelClient, **kwargs: Any) -> None:
+        original_init(self, **kwargs)
+        self.generate_from_frame_grids = AsyncMock(return_value=response)
+
+    return init
 
 
 class ConfigPathResolutionTests(unittest.TestCase):

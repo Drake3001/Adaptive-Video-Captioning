@@ -1,10 +1,13 @@
 """Change-based sampling with FFmpeg, in at most two streaming passes.
 
-Selection (unchanged): frames where the change detector fires are kept together
-with ``PADDING`` frames before and after them ("important"); about 10 % of the
-remaining frames become background candidates (none with ``context_frames: 0``,
-so no background images are held then). The result takes up to
-``context_frames`` background frames and fills the rest of ``max_frames`` with
+Scoring and allocation are separate steps. The streaming scan marks frames
+where the change detector fires together with ``PADDING`` frames before and
+after them ("important"); about 10 % of the remaining frames become background
+candidates (none with ``context_frames: 0``, so no background images are held
+then). The scan keeps only lightweight marks (index, timestamp, score); the
+:class:`~video_captioning.preprocessing.sampling.allocation.GaussianAllocator`
+then chooses indices from them without seeing any image: up to
+``context_frames`` background frames, the rest of ``max_frames`` from the
 important frames, sampled with weights favouring the strongest global change
 peaks when there are too many. Frames are returned in chronological order and
 no frame is selected twice.
@@ -30,7 +33,6 @@ grows with the number of candidates.
 
 from __future__ import annotations
 
-import random
 from collections import deque
 from collections.abc import Callable
 from contextlib import closing
@@ -41,6 +43,15 @@ import numpy as np
 
 from video_captioning.preprocessing.config import PreprocessingConfig
 from video_captioning.preprocessing.readers.ffmpeg import FFmpegReader
+from video_captioning.preprocessing.sampling.allocation import (
+    AllocationBudget,
+    FrameAllocator,
+    FrameMark,
+    GaussianAllocator,
+    GaussianCandidates,
+    SamplingRandom,
+    check_allocation,
+)
 from video_captioning.preprocessing.sampling.change_detector import DetectorState
 from video_captioning.preprocessing.sampling.types import SampledFrames
 from video_captioning.preprocessing.types import Frame, PreprocessingError, VideoMetadata
@@ -51,24 +62,13 @@ PADDING = 15
 BACKGROUND_PROBABILITY = 0.1
 """Probability that an unremarkable frame becomes a background candidate."""
 
-PEAK_COUNT = 3
-PEAK_MIN_SEPARATION_SEC = 1.5
 FALLBACK_FPS = 30.0
-
-
-@dataclass(frozen=True, slots=True)
-class _Mark:
-    """What selection needs to know about a frame, without its image."""
-
-    index: int
-    timestamp: float
-    score: float
 
 
 @dataclass
 class _Scan:
-    important: list[_Mark]
-    background: list[_Mark]
+    important: list[FrameMark]
+    background: list[FrameMark]
     decoded: int
     images: dict[int, np.ndarray] | None
     """Images of all candidates, or ``None`` when they did not fit the budget."""
@@ -88,18 +88,21 @@ class AdaptiveSampler:
         reader: FFmpegReader | None = None,
         *,
         detector_factory: Callable[[], DetectorState] = DetectorState,
+        allocator: FrameAllocator[GaussianCandidates] | None = None,
     ) -> None:
         self.reader = reader or FFmpegReader()
         self.detector_factory = detector_factory
+        self.allocator = allocator or GaussianAllocator()
 
     def sample(self, video_path: Path, config: PreprocessingConfig) -> SampledFrames:
-        rng = random.Random(config.sampling.seed)
-        np_rng = np.random.default_rng(config.sampling.seed)
+        randomness = SamplingRandom.from_seed(config.sampling.seed)
         max_frames = config.sampling.max_frames
 
         metadata = self.reader.probe(video_path)
         native_fps = _effective_fps(metadata.fps, metadata.duration_sec, metadata.frame_count)
-        scan = self._scan(video_path, config, metadata, native_fps, rng, image_budget=max_frames)
+        scan = self._scan(
+            video_path, config, metadata, native_fps, randomness, image_budget=max_frames
+        )
         if scan.decoded == 0:
             raise PreprocessingError(f"No frames could be extracted from {video_path}")
 
@@ -108,20 +111,12 @@ class AdaptiveSampler:
             duration = scan.decoded / native_fps
         metadata = metadata.model_copy(update={"duration_sec": duration, "frame_count": scan.decoded})
 
-        # A background candidate may later be pulled into the padding of a change;
-        # it then counts as important only, so no frame can be selected twice.
-        important_indices = {mark.index for mark in scan.important}
-        background = [mark for mark in scan.background if mark.index not in important_indices]
-
-        context_count = min(config.sampling.context_frames, len(background))
-        if max_frames is not None:
-            context_count = min(context_count, max_frames)
-        context = rng.sample(background, context_count) if context_count > 0 else []
-
-        budget = len(scan.important) if max_frames is None else max_frames - context_count
-        chosen = _select_important(scan.important, budget, duration, np_rng)
-
-        selected = sorted(context + chosen, key=lambda mark: mark.index)
+        marks = {mark.index: mark for mark in (*scan.background, *scan.important)}
+        budget = AllocationBudget(max_frames, config.sampling.context_frames)
+        indices = self.allocator.allocate(
+            GaussianCandidates(scan.important, scan.background, duration), budget, randomness
+        )
+        selected = [marks[index] for index in check_allocation(indices, budget, marks)]
         if not selected:
             raise PreprocessingError("No frames selected for grid.")
 
@@ -140,7 +135,7 @@ class AdaptiveSampler:
         config: PreprocessingConfig,
         metadata: VideoMetadata,
         native_fps: float,
-        rng: random.Random,
+        randomness: SamplingRandom,
         *,
         image_budget: int | None,
     ) -> _Scan:
@@ -148,16 +143,17 @@ class AdaptiveSampler:
         while the candidates fit ``image_budget`` (always when it is ``None``)."""
         detector = self.detector_factory()
         collect_background = config.sampling.context_frames > 0
-        important: list[_Mark] = []
-        background: list[_Mark] = []
+        rng = randomness.py
+        important: list[FrameMark] = []
+        background: list[FrameMark] = []
         seen: set[int] = set()
-        recent: deque[_Mark] = deque(maxlen=PADDING)
+        recent: deque[FrameMark] = deque(maxlen=PADDING)
         recent_images: dict[int, np.ndarray] = {}
         images: dict[int, np.ndarray] | None = {}
         countdown = 0
         decoded = 0
 
-        def keep(mark: _Mark, image: np.ndarray | None) -> None:
+        def keep(mark: FrameMark, image: np.ndarray | None) -> None:
             nonlocal images
             if images is None:
                 return
@@ -171,7 +167,7 @@ class AdaptiveSampler:
                 images = None  # too many candidates: fall back to a second pass
                 recent_images.clear()
 
-        def add_important(mark: _Mark, image: np.ndarray | None) -> None:
+        def add_important(mark: FrameMark, image: np.ndarray | None) -> None:
             if mark.index not in seen:
                 important.append(mark)
                 seen.add(mark.index)
@@ -182,7 +178,7 @@ class AdaptiveSampler:
             for index, image in enumerate(frames):
                 decoded = index + 1
                 is_important, score = detector.process_frame(image)
-                mark = _Mark(index=index, timestamp=index / native_fps, score=score)
+                mark = FrameMark(index=index, timestamp=index / native_fps, score=score)
 
                 if is_important:
                     for previous in recent:
@@ -210,7 +206,7 @@ class AdaptiveSampler:
         video_path: Path,
         config: PreprocessingConfig,
         metadata: VideoMetadata,
-        selected: list[_Mark],
+        selected: list[FrameMark],
     ) -> dict[int, np.ndarray]:
         """Pass 2: decode again, keep only the selected frames, stop after the last."""
         wanted = {mark.index for mark in selected}
@@ -228,31 +224,3 @@ class AdaptiveSampler:
                 f"Second decoding pass of {video_path.name} returned fewer frames than the first"
             )
         return images
-
-
-def _select_important(
-    important: list[_Mark], budget: int, duration: float, np_rng: np.random.Generator
-) -> list[_Mark]:
-    if len(important) <= budget:
-        return list(important)
-
-    peaks: list[_Mark] = []
-    for mark in sorted(important, key=lambda m: m.score, reverse=True):
-        if all(abs(mark.timestamp - peak.timestamp) > PEAK_MIN_SEPARATION_SEC for peak in peaks):
-            peaks.append(mark)
-        if len(peaks) >= PEAK_COUNT:
-            break
-
-    sigma = duration / 4.0 if duration > 0 else 1.0
-    timestamps = np.array([mark.timestamp for mark in important], dtype=np.float64)
-    weights = np.zeros(len(important), dtype=np.float64)
-    for peak in peaks:
-        weights += np.exp(-0.5 * ((timestamps - peak.timestamp) / sigma) ** 2)
-
-    total = weights.sum()
-    weights = weights / total if total > 0 else np.full(len(important), 1.0 / len(important))
-    weights = 0.5 * weights + 0.5 / len(important)
-    weights /= weights.sum()
-
-    indices = np_rng.choice(len(important), size=budget, replace=False, p=weights)
-    return [important[i] for i in indices]

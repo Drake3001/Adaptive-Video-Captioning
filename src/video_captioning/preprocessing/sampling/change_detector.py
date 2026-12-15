@@ -33,14 +33,14 @@ DEFAULT_MAX_DIM: int = 128
 """Longest-edge cap for the greyscale comparison images."""
 
 
-def _to_gray(frame: np.ndarray) -> np.ndarray:
+def to_gray(frame: np.ndarray) -> np.ndarray:
     """Convert a BGR frame to single-channel greyscale."""
     if frame.ndim == 2:
         return frame
     return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
-def _downscale(gray: np.ndarray, max_dim: int) -> np.ndarray:
+def downscale(gray: np.ndarray, max_dim: int) -> np.ndarray:
     """Downscale *gray* so its longest edge is at most *max_dim*."""
     h, w = gray.shape[:2]
     longest = max(h, w)
@@ -76,8 +76,8 @@ class DetectorState:
 
     def process_frame(self, frame: np.ndarray) -> tuple[bool, float]:
         """Evaluate a BGR or greyscale frame. Returns ``(is_important, score)``."""
-        gray = _to_gray(frame)
-        small = _downscale(gray, self.max_dim).astype(np.float32)
+        gray = to_gray(frame)
+        small = downscale(gray, self.max_dim).astype(np.float32)
         # Heavy blur suppresses high-frequency noise such as rippling water.
         small = cv2.GaussianBlur(small, (11, 11), 0)
 

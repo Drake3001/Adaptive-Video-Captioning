@@ -16,8 +16,8 @@ turns that sequence into the times the samplers use:
   and more than ``RESET_PERIODS`` frame periods (e.g. files concatenated
   byte-wise, whose second part starts its clock again), starts a new
   segment: its first frame is placed one period after the previous frame
-  and the following frames keep their spacing from there. Only measured
-  timestamps count when detecting a jump, never extrapolated frame times.
+  and the following frames keep their spacing from there. A jump is measured
+  from the highest observed PTS in this segment, ignoring extrapolated times.
 
 :func:`constant_rate_times` is the constant-frame-rate guard: if every time is
 within half a frame period of ``index / fps``, the exact ``index / fps``
@@ -40,7 +40,7 @@ CFR_TOLERANCE = 0.5
 
 RESET_SECONDS = 0.5
 RESET_PERIODS = 2.0
-"""A PTS this far before the previous frame (both limits) is a clock reset, not jitter."""
+"""A backward jump must exceed both limits to start a new segment."""
 
 
 class PresentationClock:
@@ -58,7 +58,7 @@ class PresentationClock:
         self.resets = 0
         """Clock resets: new segments whose origin was shifted."""
         self._origin: float | None = None
-        self._last_pts: float | None = None
+        self._peak_pts: float | None = None
 
     def __len__(self) -> int:
         return len(self.times)
@@ -73,18 +73,20 @@ class PresentationClock:
             if self._origin is None:
                 self._origin = pts - expected
             time = pts - self._origin
-            if self.times and time < self.times[-1]:
-                # Extrapolation may run ahead even when the source PTS increase.
-                back = self._last_pts - pts if self._last_pts is not None else 0.0
-                limit = max(RESET_SECONDS, RESET_PERIODS * self.period)
-                if back > limit and not math.isclose(back, limit, rel_tol=0, abs_tol=1e-9):
-                    self.resets += 1
-                    self._origin = pts - expected
-                    time = expected
-                else:
+            limit = max(RESET_SECONDS, RESET_PERIODS * self.period)
+            # Compare on the source time axis so the threshold is rounded at
+            # the same precision as the timestamps, even for large origins.
+            if self._peak_pts is not None and pts + limit < self._peak_pts:
+                self.resets += 1
+                self._origin = pts - expected
+                self._peak_pts = pts
+                time = expected
+            else:
+                if self._peak_pts is None or pts > self._peak_pts:
+                    self._peak_pts = pts
+                if self.times and time < self.times[-1]:
                     self.reordered += 1
                     time = self.times[-1]
-            self._last_pts = pts
         self.times.append(time)
         return time
 

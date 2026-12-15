@@ -5,6 +5,7 @@ without ffmpeg); the rest use scripted readers and logs.
 """
 
 import io
+import os
 import shutil
 import subprocess
 import tempfile
@@ -23,7 +24,7 @@ from video_captioning.preprocessing import (
     VideoMetadata,
 )
 from video_captioning.preprocessing.readers import ffmpeg as ffmpeg_module
-from video_captioning.preprocessing.readers.ffmpeg import TimedFrame, _ShowinfoLog
+from video_captioning.preprocessing.readers.ffmpeg import TimedFrame, _ShowinfoLog, select_video_stream
 from video_captioning.preprocessing.sampling.activity import (
     ActivityScorer,
     ActivityScoringConfig,
@@ -135,6 +136,12 @@ class RealVfrTests(unittest.TestCase):
         for frame in result.frames:
             self.assertAlmostEqual(frame.timestamp, expected[frame.index])
 
+    def test_forced_terminal_color_does_not_affect_pts(self) -> None:
+        with patch.dict(os.environ, AV_LOG_FORCE_COLOR="1"):
+            frames = list(FFmpegReader().iter_timed_frames(self.video, max_dim=64))
+            self.assertEqual(os.environ["AV_LOG_FORCE_COLOR"], "1")
+        self.assertEqual([frame.pts for frame in frames], [frame.pts for frame in self.reference])
+
     def test_early_close_reaps_ffmpeg_and_its_log_thread(self) -> None:
         frames = FFmpegReader().iter_timed_frames(self.video, max_dim=64)
         next(frames)
@@ -195,6 +202,22 @@ class ShowinfoLogTests(unittest.TestCase):
             log.pts(1)
         log.close()
 
+    def test_thread_start_failure_reaps_decoder_and_closes_pipes(self) -> None:
+        proc = Mock()
+        meta = VideoMetadata(path="v", duration_sec=1, fps=10, frame_count=10, width=2, height=2)
+        with (
+            patch.object(ffmpeg_module, "ensure_ffmpeg", return_value=("ffmpeg", "ffprobe")),
+            patch.object(FFmpegReader, "_video_stream", return_value=(0, {})),
+            patch.object(ffmpeg_module.subprocess, "Popen", return_value=proc),
+            patch.object(threading.Thread, "start", side_effect=RuntimeError("thread unavailable")),
+            self.assertRaisesRegex(RuntimeError, "thread unavailable"),
+        ):
+            list(FFmpegReader().iter_timed_frames(Path("v.mp4"), max_dim=2, metadata=meta))
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once()
+        proc.stdout.close.assert_called_once()
+        proc.stderr.close.assert_called_once()
+
     def test_reader_rejects_more_timestamps_than_frames(self) -> None:
         proc = Mock()
         proc.stdout.read.side_effect = [b"\x00" * 12, b""]
@@ -203,6 +226,7 @@ class ShowinfoLogTests(unittest.TestCase):
         meta = VideoMetadata(path="v", duration_sec=1, fps=10.0, frame_count=10, width=2, height=2)
         with (
             patch.object(ffmpeg_module, "ensure_ffmpeg", return_value=("ffmpeg", "ffprobe")),
+            patch.object(FFmpegReader, "_video_stream", return_value=(0, {})),
             patch.object(ffmpeg_module.subprocess, "Popen", return_value=proc),
             self.assertRaisesRegex(PreprocessingError, "2 frame timestamps for 1 frames"),
         ):
@@ -309,6 +333,139 @@ class ScorerTimingTests(unittest.TestCase):
         np.testing.assert_allclose(smooth_centered_in_time(values, times, 0.0), values)
         default = ActivityScoringConfig()
         self.assertGreater(default.smoothing_seconds, 0)
+
+
+def _ffmpeg(*args: str) -> None:
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *args], check=True)
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe not on PATH")
+class RealGapAndStreamTests(unittest.TestCase):
+    """Gaps a demuxer would "repair", gaps that shrink the average rate, stream choice."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        d = cls.dir = Path(cls._tmp.name)
+        x264 = ("-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "0")
+        # 6 frames, a 20 s jump, 6 frames; MPEG-TS flags timestamp discontinuities.
+        _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10:duration=1.2",
+                "-vf", "setpts=PTS+200*floor(N/6)", *x264, str(d / "gap.ts"))
+        # Black at 0.0/0.1/0.2 s, white from 100.3 s: average rate 0.06 FPS.
+        _ffmpeg("-f", "lavfi", "-i", "color=black:size=128x96:rate=10:duration=0.6",
+                "-vf", "negate=enable='gte(n,3)',setpts='PTS+1000*gte(N,3)'", *x264,
+                str(d / "freeze.mp4"))
+        # The change comes right after the first frame, before any regular gap.
+        _ffmpeg("-f", "lavfi", "-i", "color=black:size=128x96:rate=10:duration=0.5",
+                "-vf", "negate=enable='gte(n,1)',setpts='PTS+1000*gte(N,1)'", *x264,
+                str(d / "early.mp4"))
+        red = ("-f", "lavfi", "-i", "color=red:size=32x24:rate=10:duration=0.5")
+        blue = ("-f", "lavfi", "-i", "color=blue:size=128x96:rate=10:duration=0.5")
+        _ffmpeg(*red, *blue, "-map", "0", "-map", "1", "-c:v", "libx264",
+                "-disposition:v:0", "0", "-disposition:v:1", "default", str(d / "default.mkv"))
+        _ffmpeg(*red, *blue, "-map", "0", "-map", "1", "-c:v", "libx264",
+                "-disposition:v:0", "0", "-disposition:v:1", "0", str(d / "nodefault.mkv"))
+        _ffmpeg("-f", "lavfi", "-i", "color=green:size=64x48", "-frames:v", "1", str(d / "cover.png"))
+        _ffmpeg("-i", str(d / "cover.png"), *blue, "-map", "0", "-map", "1", "-c:v:0", "png",
+                "-c:v:1", "libx264", "-disposition:v:0", "attached_pic", "-disposition:v:1", "0",
+                str(d / "cover.mp4"))
+        # Constant 800 FPS stored with millisecond timestamps (1, 2, 1, 2 ms apart).
+        _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48:rate=800:duration=0.5",
+                "-c:v", "ffv1", str(d / "q800.mkv"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def _times(self, name: str) -> list[float]:
+        reader = FFmpegReader()
+        clock = PresentationClock(reader.probe(self.dir / name).fps)
+        return [round(clock.next(f.pts), 6) for f in reader.iter_timed_frames(self.dir / name, max_dim=64)]
+
+    def test_timestamp_jumps_are_kept_and_start_at_zero(self) -> None:
+        self.assertEqual(self._times("gap.ts"), [0.0, 0.1, 0.2, 0.3, 0.4, 0.5,
+                                                 20.6, 20.7, 20.8, 20.9, 21.0, 21.1])
+        self.assertEqual(self._times("freeze.mp4"), [0.0, 0.1, 0.2, 100.3, 100.4, 100.5])
+
+    def test_gap_clip_in_one_and_two_passes(self) -> None:
+        video = self.dir / "gap.ts"
+        reference = list(FFmpegReader().iter_timed_frames(video, max_dim=512))
+        times = self._times("gap.ts")
+        for config, passes in ((_proportional(30), 1), (_proportional(3), 2),
+                               (_gaussian(None, 1), 1), (_gaussian(3, 1), 2)):
+            with self.subTest(method=config.sampling.allocation.method, passes=passes):
+                reader = CountingReader()
+                result = AdaptiveSampler(reader).sample(video, config)
+                self.assertEqual(reader.passes, passes)
+                self.assertTrue(result.frames)
+                for frame in result.frames:
+                    self.assertAlmostEqual(frame.timestamp, times[frame.index])
+                    np.testing.assert_array_equal(frame.image, reference[frame.index].image)
+
+    def test_change_after_a_long_freeze_scores_like_a_cut(self) -> None:
+        for name, cut in (("freeze.mp4", 3), ("early.mp4", 1)):
+            with self.subTest(video=name):
+                video = self.dir / name
+                reader = FFmpegReader()
+                self.assertLess(reader.probe(video).fps, 1.0)  # the average rate is useless
+                self.assertEqual(reader.nominal_fps(video), 10.0)
+                scorers: list[ActivityScorer] = []
+
+                def factory(*args, **kwargs):
+                    scorers.append(ActivityScorer(*args, **kwargs))
+                    return scorers[-1]
+
+                result = AdaptiveSampler(reader, scorer_factory=factory).sample(
+                    video, _proportional(1)
+                )
+                activity = scorers[0].finish().activity
+                self.assertTrue(np.all(activity[:cut] == 0), activity)
+                self.assertGreater(activity[cut], 0.5, activity)
+                self.assertEqual([f.index for f in result.frames], [cut])
+
+    def test_quantised_constant_rate_scores_as_without_times(self) -> None:
+        video = self.dir / "q800.mkv"
+        reader = FFmpegReader()
+        fps = reader.probe(video).fps
+        frames = list(reader.iter_timed_frames(video, max_dim=64))
+        clock = PresentationClock(fps)
+        plain, timed = ActivityScorer(fps), ActivityScorer(fps, frame_period=1 / reader.nominal_fps(video))
+        for frame in frames:
+            plain.update(frame.image)
+            timed.update(frame.image, clock.next(frame.pts))
+        self.assertGreater(len({round(b - a, 6) for a, b in zip(clock.times, clock.times[1:])}), 1)
+        np.testing.assert_array_equal(plain.finish().activity, timed.finish().activity)
+
+    def test_probe_and_decode_use_the_same_stream(self) -> None:
+        cases = {"default.mkv": ((128, 96), (255, 0, 0)), "nodefault.mkv": ((32, 24), (0, 0, 255)),
+                 "cover.mp4": ((128, 96), (255, 0, 0))}
+        for name, (size, bgr) in cases.items():
+            with self.subTest(video=name):
+                reader = FFmpegReader()
+                meta = reader.probe(self.dir / name)
+                [first, *_] = list(reader.iter_frames(self.dir / name, max_dim=512))
+                self.assertEqual((meta.width, meta.height), size)
+                self.assertEqual(first.shape[:2], size[::-1])
+                np.testing.assert_allclose(first[0, 0], bgr, atol=4)
+
+
+class StreamSelectionTests(unittest.TestCase):
+    def test_default_wins_cover_art_is_skipped_and_order_breaks_ties(self) -> None:
+        def video(index, default=0, attached=0):
+            return {"index": index, "codec_type": "video",
+                    "disposition": {"default": default, "attached_pic": attached}}
+
+        audio = {"index": 0, "codec_type": "audio", "disposition": {"default": 1}}
+        cases = [
+            ([audio, video(1), video(2, default=1)], 2),
+            ([video(0, default=1, attached=1), video(1), video(2)], 1),
+            ([audio, video(1), video(2)], 1),
+            ([{"codec_type": "video"}], 0),  # index missing: position
+        ]
+        for streams, expected in cases:
+            with self.subTest(streams=streams):
+                self.assertEqual(select_video_stream(streams)[0], expected)
+        self.assertIsNone(select_video_stream([audio, video(1, attached=1)]))
 
 
 if __name__ == "__main__":

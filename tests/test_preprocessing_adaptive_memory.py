@@ -278,6 +278,7 @@ class FFmpegShutdownTests(unittest.TestCase):
     def _frames(self, proc: Mock):
         meta = VideoMetadata(path="v", duration_sec=1, fps=10.0, frame_count=10, width=2, height=2)
         self.enterContext(patch.object(ffmpeg_module, "ensure_ffmpeg", return_value=("ffmpeg", "ffprobe")))
+        self.enterContext(patch.object(FFmpegReader, "_video_stream", return_value=(0, {})))
         self.enterContext(patch.object(ffmpeg_module.subprocess, "Popen", return_value=proc))
         return FFmpegReader().iter_frames(Path("v.mp4"), max_dim=2, metadata=meta)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -46,14 +47,36 @@ def _stream_fps(stream: dict) -> float:
     return _parse_fps(stream.get("avg_frame_rate")) or _parse_fps(stream.get("r_frame_rate"))
 
 
+def select_video_stream(streams: list[dict]) -> tuple[int, dict] | None:
+    """The video stream to read and its absolute index, or ``None``.
+
+    Cover art (``attached_pic``) is skipped. Among the rest, the first stream
+    marked ``default`` wins, else the first one in file order. Probing and
+    decoding both use this choice, so metadata and frames always describe the
+    same stream. (ffmpeg's own automatic choice, the largest picture, is not
+    used: it ignores ``default`` and may change with encoder settings.)
+    """
+    candidates = []
+    for position, stream in enumerate(streams):
+        disposition = stream.get("disposition") or {}
+        if stream.get("codec_type") != "video" or disposition.get("attached_pic") == 1:
+            continue
+        index = stream.get("index")
+        candidates.append((index if isinstance(index, int) else position, stream))
+    if not candidates:
+        return None
+    defaults = [c for c in candidates if (c[1].get("disposition") or {}).get("default") == 1]
+    return (defaults or candidates)[0]
+
+
 class FFmpegReader:
     """Decodes with the ``ffmpeg`` executable; ffmpeg scales frames to ``max_dim``.
 
     Frames are streamed one at a time from a pipe, so memory use does not grow
-    with video length.
+    with video length. The stream is chosen by :func:`select_video_stream`.
     """
 
-    def probe(self, video_path: Path) -> VideoMetadata:
+    def _probe_json(self, video_path: Path) -> dict:
         _, ffprobe = ensure_ffmpeg()
         proc = subprocess.run(
             [
@@ -78,11 +101,24 @@ class FFmpegReader:
             payload = json.loads(proc.stdout)
         except json.JSONDecodeError as error:
             raise PreprocessingError(f"ffprobe returned invalid JSON for {video_path}") from error
+        return payload if isinstance(payload, dict) else {}
 
-        streams = payload.get("streams") or []
-        video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-        if video_stream is None:
+    def _video_stream(self, video_path: Path, payload: dict | None = None) -> tuple[int, dict]:
+        payload = self._probe_json(video_path) if payload is None else payload
+        selected = select_video_stream(payload.get("streams") or [])
+        if selected is None:
             raise PreprocessingError(f"No video stream found in {video_path}")
+        return selected
+
+    def nominal_fps(self, video_path: Path) -> float:
+        """``r_frame_rate`` of the selected stream (the base rate of its timestamps),
+        ``0.0`` when unknown. Unlike ``avg_frame_rate`` it is not lowered by gaps."""
+        _, stream = self._video_stream(video_path)
+        return _parse_fps(stream.get("r_frame_rate"))
+
+    def probe(self, video_path: Path) -> VideoMetadata:
+        payload = self._probe_json(video_path)
+        _, video_stream = self._video_stream(video_path, payload)
 
         width = int(metric(video_stream.get("width")))
         height = int(metric(video_stream.get("height")))
@@ -135,11 +171,16 @@ class FFmpegReader:
         otherwise be constant-rate), so frame ``i`` here is the ``i``-th
         decoded frame of the source. The ``showinfo`` filter, last in the
         chain, logs each frame's PTS on stderr in the same order; those values
-        are seconds on ffmpeg's input time axis (the container start is 0), or
-        ``None`` for a frame without a PTS. No extra decoding is needed.
+        are seconds on the source time axis shifted so the container starts at
+        0, or ``None`` for a frame without a PTS. No extra decoding is needed.
+
+        ``-copyts -start_at_zero`` keeps the source timestamps: without it
+        ffmpeg "repairs" large timestamp jumps in formats such as MPEG-TS, which
+        would erase real gaps between frames.
         """
         ffmpeg, _ = ensure_ffmpeg()
         meta = metadata or self.probe(video_path)
+        stream_index, _ = self._video_stream(video_path)
         target_w, target_h = scaled_dims(meta.width, meta.height, max_dim)
         frame_bytes = target_w * target_h * 3
 
@@ -149,10 +190,12 @@ class FFmpegReader:
             "-nostats",
             "-loglevel",
             "info",
+            "-copyts",
+            "-start_at_zero",
             "-i",
             str(video_path),
             "-map",
-            "0:v:0",
+            f"0:{stream_index}",
             "-vf",
             f"scale={target_w}:{target_h},showinfo=checksum=0",
             "-fps_mode",
@@ -163,15 +206,19 @@ class FFmpegReader:
             "bgr24",
             "pipe:1",
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # showinfo is parsed as plain text, independently of terminal preferences.
+        env = os.environ.copy()
+        env.pop("AV_LOG_FORCE_COLOR", None)
+        env["AV_LOG_FORCE_NOCOLOR"] = "1"
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         if proc.stdout is None or proc.stderr is None:
             _stop(proc, early=True)
             raise PreprocessingError(f"ffmpeg failed to open its pipes for {video_path}")
-        log = _ShowinfoLog(proc.stderr)
-
+        log = None
         finished = False
         count = 0
         try:
+            log = _ShowinfoLog(proc.stderr)
             while True:
                 raw = proc.stdout.read(frame_bytes)
                 if not raw or len(raw) < frame_bytes:
@@ -186,7 +233,13 @@ class FFmpegReader:
             # is raised here, so an early stop (which makes ffmpeg exit with
             # SIGPIPE/SIGKILL) never replaces the consumer's own exception.
             return_code = _stop(proc, early=not finished)
-            log.close()
+            if log is not None:
+                log.close()
+            else:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
         if return_code is None:
             raise PreprocessingError(f"ffmpeg did not exit after decoding {video_path}")
         if return_code != 0:

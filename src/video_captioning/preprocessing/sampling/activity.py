@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import math
 from array import array
+from collections import deque
 from dataclasses import dataclass
 
 import cv2
@@ -135,22 +136,42 @@ class ActivityScorer:
 
     ``timestamp`` is the frame's presentation time (see
     :class:`~video_captioning.preprocessing.sampling.timing.PresentationClock`);
-    without one, frame ``i`` is at ``i / fps``. A frame whose distance to the
-    previous one is within half a period of ``1 / fps`` advances the averages
-    by exactly one nominal period, so constant-rate input scores as before.
+    without one, frame ``i`` is at ``i / fps``. While the frame and its
+    predecessor lie within half a period of the ``index / fps`` grid (the same
+    test as the constant-rate guard, so timestamps quantised by a coarse time
+    base still count), the averages advance by exactly one nominal period and
+    constant-rate input scores as before.
+
     Otherwise (variable frame rate) the averages follow the real time: the
-    previous frame is first held for the part of the gap beyond one period,
-    then the new frame enters with a step of ``min(gap, 1 / fps)``. A long
-    freeze therefore settles both averages on the frozen picture and the next
-    change scores like a cut; a zero gap leaves the averages unchanged.
+    previous frame is first held for the part of the gap beyond one local
+    frame step, then the new frame enters with a step of ``min(gap, local
+    step)``. The local step is the median of the last few gaps between frames,
+    or ``frame_period`` before any gap is known (the stream's nominal rate,
+    e.g. ffprobe's ``r_frame_rate``; ``1 / fps`` by default). It deliberately
+    does not depend on the average rate of the whole video, which long gaps
+    lower arbitrarily. A long freeze therefore settles both averages on the
+    frozen picture and the next change scores like a cut, also when the gap
+    comes first; a zero gap leaves the averages unchanged.
     """
 
-    def __init__(self, fps: float, config: ActivityScoringConfig | None = None) -> None:
+    RECENT_GAPS = 15
+    """Gaps whose median gives the local frame step of a variable-rate stream."""
+
+    def __init__(
+        self,
+        fps: float,
+        config: ActivityScoringConfig | None = None,
+        *,
+        frame_period: float | None = None,
+    ) -> None:
         if not (math.isfinite(fps) and fps > 0):
             raise ValueError("fps must be a finite number greater than 0")
         self.fps = fps
         self.config = config or ActivityScoringConfig()
         self._period = 1.0 / fps
+        if frame_period is None or not (math.isfinite(frame_period) and frame_period > 0):
+            frame_period = self._period
+        self._frame_period = frame_period
         self._fast_alpha = ema_alpha(self.config.fast_tau_seconds, fps)
         self._slow_alpha = ema_alpha(self.config.slow_tau_seconds, fps)
         self._fast: np.ndarray | None = None
@@ -159,29 +180,41 @@ class ActivityScorer:
         self._motion = array("d")
         self._structure = array("d")
         self._times = array("d")
+        self._gaps: deque[float] = deque(maxlen=self.RECENT_GAPS)
+        self._on_grid = True
 
     def update(self, frame: np.ndarray, timestamp: float | None = None) -> None:
+        index = len(self._times)
         if timestamp is None:
-            timestamp = len(self._times) / self.fps
-        gap = timestamp - self._times[-1] if self._times else self._period
+            timestamp = index / self.fps
+        gap = timestamp - self._times[-1] if self._times else 0.0
+        previous_on_grid = self._on_grid
+        self._on_grid = abs(timestamp - index / self.fps) <= CFR_TOLERANCE * self._period
         self._times.append(timestamp)
         small = self._prepare(frame)
         if self._fast is None or self._slow is None or self._fast.shape != small.shape:
             self._fast = small.copy()
             self._slow = small.copy()
-        elif abs(gap - self._period) <= CFR_TOLERANCE * self._period:
+        elif previous_on_grid and self._on_grid:
             # In place, so no new full-size array is allocated per frame.
             cv2.addWeighted(small, self._fast_alpha, self._fast, 1.0 - self._fast_alpha, 0, dst=self._fast)
             cv2.addWeighted(small, self._slow_alpha, self._slow, 1.0 - self._slow_alpha, 0, dst=self._slow)
         else:
             self._advance(small, max(gap, 0.0))
+        if gap > 0:
+            self._gaps.append(gap)
         self._previous = small
         difference = cv2.absdiff(self._fast, self._slow)
         self._motion.append(float(np.percentile(difference, MOTION_PERCENTILE)))
         self._structure.append(float(cv2.Laplacian(difference, cv2.CV_32F).var()))
 
+    def _local_step(self) -> float:
+        if not self._gaps:
+            return self._frame_period
+        return float(np.median(self._gaps))
+
     def _advance(self, small: np.ndarray, gap: float) -> None:
-        step = min(gap, self._period)
+        step = min(gap, self._local_step())
         hold = gap - step
         for average, tau in (
             (self._fast, self.config.fast_tau_seconds),

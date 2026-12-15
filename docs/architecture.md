@@ -109,23 +109,39 @@ write_results(results, "output/results.json")
    time axis. FFmpeg decodes every source frame exactly once
    (`-fps_mode passthrough`, so variable-frame-rate input is not padded with
    duplicated frames) and the `showinfo` filter reports each frame's exact
-   PTS in the same decoding pass. Times are seconds since the first decoded
-   frame, so a stream with a non-zero start time still begins at 0. If every
-   time lies within half a frame period of `index / fps`, the exact
-   `index / fps` values are used, so constant-rate videos select the same
-   frames as before. Otherwise the measured times are used: the activity
-   averages follow real time (a long freeze followed by a change scores like
-   a cut), smoothing, proportional windows and `min_interval_seconds` use
-   seconds, and Gaussian peaks are placed in seconds. The second decoding
+   PTS in the same decoding pass. `-copyts -start_at_zero` keeps the source
+   timestamps, so a real jump (e.g. in MPEG-TS, where ffmpeg would otherwise
+   "repair" discontinuities) stays a gap. Times are seconds since the first
+   decoded frame, so a stream with a non-zero start time still begins at 0.
+   If every time lies within half a frame period of `index / fps`, the exact
+   `index / fps` values are used, so constant-rate videos (also with
+   timestamps quantised by a coarse time base) select the same frames as
+   before. Otherwise the measured times are used: smoothing, proportional
+   windows and `min_interval_seconds` use seconds, Gaussian peaks are placed
+   in seconds, and the activity averages follow real time. Their step is the
+   local frame interval (the median of the last 15 gaps, or the stream's
+   nominal `r_frame_rate` before any gap is known), never the average rate
+   of the whole video, which long gaps lower arbitrarily. A long freeze
+   therefore settles the averages on the frozen picture and the next change
+   scores like a cut, also when the gap comes first. The second decoding
    pass must reproduce the first pass's times or the task fails.
+
+   The video stream is chosen once per file, the same way for probing and
+   decoding: cover art (`attached_pic`) is skipped, the first stream marked
+   `default` wins, else the first video stream in file order. (ffmpeg's own
+   automatic choice, the largest picture, is not used.)
 
    Limits: a frame without a PTS is placed one nominal period after the
    previous frame, and a PTS earlier than the previous frame's time is raised
    to it (times never decrease). Timing jitter below half a frame period is
-   ignored on constant-rate streams. `uniform` sampling (OpenCV) still uses
-   `index / fps` and is meant for constant-rate input. The Gaussian
-   `PADDING` and the background probability count frames, not seconds. Only
-   the first video stream is decoded.
+   ignored on constant-rate streams. A change right after a long gap at the
+   very start relies on `r_frame_rate`; if that is implausible (e.g. a
+   container's 1000 FPS time base) the first such change scores weaker.
+   Very slow sequences (seconds per frame, such as slide shows) score little
+   motion with the default time constants, at constant and variable rate
+   alike. `uniform` sampling (OpenCV) still uses `index / fps` and is meant
+   for constant-rate input. The Gaussian `PADDING` and the background
+   probability count frames, not seconds.
 3. `VideoAnalyzer` sends grids with layout metadata or individual frames with
    timestamps. It parses the VLM response as JSON (including supported
    fenced responses) and validates it against the schema of the analysis

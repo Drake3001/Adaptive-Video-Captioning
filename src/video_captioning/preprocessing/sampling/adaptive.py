@@ -177,7 +177,7 @@ class AdaptiveSampler:
         *,
         detector_factory: Callable[[], DetectorState] = DetectorState,
         allocator: FrameAllocator[GaussianCandidates] | None = None,
-        scorer_factory: Callable[[float, ActivityScoringConfig], ActivityScorer] = ActivityScorer,
+        scorer_factory: Callable[..., ActivityScorer] = ActivityScorer,
         proportional_factory: Callable[
             [ProportionalAllocationConfig], FrameAllocator[ActivityTimeline]
         ] = ProportionalAllocator,
@@ -284,7 +284,13 @@ class AdaptiveSampler:
     ) -> _ActivityScan:
         """Pass 1 for ``proportional``: activity of every frame; the frames
         themselves only while all of them fit ``image_budget``."""
-        scorer = self.scorer_factory(native_fps, config.sampling.scoring_config)
+        nominal = getattr(self.reader, "nominal_fps", None)
+        nominal_fps = nominal(video_path) if nominal is not None else 0.0
+        scorer = self.scorer_factory(
+            native_fps,
+            config.sampling.scoring_config,
+            frame_period=1.0 / nominal_fps if nominal_fps > 0 else None,
+        )
         clock = PresentationClock(native_fps)
         images: dict[int, np.ndarray] | None = {}
         frames = _timed_frames(self.reader, video_path, config, metadata)

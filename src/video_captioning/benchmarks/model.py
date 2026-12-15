@@ -24,6 +24,7 @@ import structlog
 
 from video_captioning.io.api import configure_logging, load_input
 from video_captioning.schemas import VideoTask, require_valid_tasks
+from video_captioning.workflow.errors import public_error
 from video_captioning.io.download import resolve_video_path
 from video_captioning.models.api import create_async_model_client, create_model_client
 from video_captioning.models.client import AsyncModelClient, ModelClient
@@ -110,7 +111,7 @@ def _failed_output_record(
         "prompt": prompt_name,
         "elapsed_s": elapsed_s,
         "status": "failed",
-        "error": str(error),
+        "error": public_error(error),
         "grids_sent": grids_sent,
     }
 
@@ -177,7 +178,7 @@ def process_task(
                 "model_grid_request_failed",
                 task_id=task_id,
                 prompt=prompt.name,
-                error=str(error),
+                error=public_error(error),
             )
             continue
 
@@ -197,7 +198,7 @@ def process_task(
                 "model_grid_request_failed",
                 task_id=task_id,
                 prompt=prompt.name,
-                error=str(exc),
+                error=public_error(exc),
             )
             continue
 
@@ -250,13 +251,13 @@ def process_task(
 
 def _handle_bench_task_error(task: VideoTask, error: Exception, model_config: ModelConfig) -> dict:
     task_id = task.task_id
-    log.error("model_task_failed", task_id=task_id, error=str(error))
+    log.error("model_task_failed", task_id=task_id, error=public_error(error))
     return {
         "task_id": task_id,
         "video_url": task.video_url,
         "model": _model_info(model_config),
         "status": "failed",
-        "error": str(error),
+        "error": public_error(error),
     }
 
 
@@ -319,7 +320,7 @@ async def run_model_benchmark_task(
                 "model_grid_request_failed",
                 task_id=task_id,
                 prompt=prompt.name,
-                error=str(error),
+                error=public_error(error),
             )
             continue
 
@@ -338,7 +339,7 @@ async def run_model_benchmark_task(
                 "model_grid_request_failed",
                 task_id=task_id,
                 prompt=prompt.name,
-                error=str(exc),
+                error=public_error(exc),
             )
             continue
 

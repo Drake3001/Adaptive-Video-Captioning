@@ -9,7 +9,7 @@ from typing import Iterator
 
 import numpy as np
 
-from video_captioning.preprocessing.types import PreprocessingError, VideoMetadata
+from video_captioning.preprocessing.types import PreprocessingError, VideoMetadata, metric
 
 
 def ensure_ffmpeg() -> tuple[str, str]:
@@ -25,8 +25,8 @@ def _parse_fps(value: str | None) -> float:
     if not value or value in {"0/0", "0"}:
         return 0.0
     try:
-        return float(Fraction(value))
-    except (ValueError, ZeroDivisionError):
+        return metric(Fraction(value))
+    except (ValueError, ZeroDivisionError, TypeError):
         return 0.0
 
 
@@ -74,30 +74,13 @@ def probe_metadata(video_path: Path | str) -> VideoMetadata:
     if video_stream is None:
         raise PreprocessingError(f"No video stream found in {video_path}")
 
-    width = int(video_stream.get("width") or 0)
-    height = int(video_stream.get("height") or 0)
+    width = int(metric(video_stream.get("width")))
+    height = int(metric(video_stream.get("height")))
     fps = _parse_fps(video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate"))
+    frame_count = int(metric(video_stream.get("nb_frames")))
 
-    frame_count = 0
-    nb_frames = video_stream.get("nb_frames")
-    if nb_frames is not None:
-        try:
-            frame_count = int(nb_frames)
-        except (TypeError, ValueError):
-            frame_count = 0
-
-    duration = 0.0
     format_info = payload.get("format") or {}
-    if format_info.get("duration") is not None:
-        try:
-            duration = float(format_info["duration"])
-        except (TypeError, ValueError):
-            duration = 0.0
-    elif video_stream.get("duration") is not None:
-        try:
-            duration = float(video_stream["duration"])
-        except (TypeError, ValueError):
-            duration = 0.0
+    duration = metric(format_info.get("duration")) or metric(video_stream.get("duration"))
 
     if frame_count <= 0 and duration > 0 and fps > 0:
         frame_count = int(round(duration * fps))

@@ -20,8 +20,16 @@ def preprocess(
     if options.upload_mode not in UPLOAD_MODES:
         raise PreprocessingError(f"Unknown upload mode: {options.upload_mode}")
     path = Path(video_path)
-    if options.strategy == "naive":
-        return preprocess_naive(task_id, path, options)
-    if options.strategy == "smart":
+    if options.strategy not in ("naive", "smart"):
+        raise PreprocessingError(f"Unknown preprocessing strategy: {options.strategy}")
+    try:
+        if options.strategy == "naive":
+            return preprocess_naive(task_id, path, options)
         return preprocess_smart(path, options)
-    raise PreprocessingError(f"Unknown preprocessing strategy: {options.strategy}")
+    except PreprocessingError:
+        raise
+    except Exception as error:
+        # Decoder/IO failures of one video must not abort a batch or benchmark run.
+        raise PreprocessingError(
+            f"{type(error).__name__} while preprocessing {path.name}"
+        ) from error

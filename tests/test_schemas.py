@@ -47,6 +47,9 @@ class VideoTaskTests(unittest.TestCase):
             {"task_id": 5, "video_url": URL},
             {"task_id": "v1", "video_url": "file:///etc/passwd"},
             {"task_id": "v1", "video_url": "https://"},
+            {"task_id": "v1", "video_url": "https://:443/a"},
+            {"task_id": "v1", "video_url": "https://bad host/a"},
+            {"task_id": "v1", "video_url": "https://example.org:invalid/a"},
             {"task_id": "v1", "video_url": URL, "styles": []},
             {"task_id": "v1", "video_url": URL, "styles": ["formal", "formal"]},
             {"task_id": "v1", "video_url": URL, "styles": "formal"},
@@ -55,6 +58,35 @@ class VideoTaskTests(unittest.TestCase):
         for record in invalid:
             with self.subTest(record=record), self.assertRaises(ValidationError):
                 VideoTask.model_validate(record)
+
+    def test_signed_url_is_kept_byte_for_byte(self) -> None:
+        signed = "https://storage.example.org/b/v%2Fx.mp4?X-Goog-Signature=a%2Fb+c%3D&Expires=1"
+        self.assertEqual(VideoTask(task_id="v", video_url=f"  {signed} ").video_url, signed)
+
+    def test_duplicate_ids_are_rejected_after_normalisation(self) -> None:
+        parsed = parse_tasks([
+            {"task_id": "v1", "video_url": URL},
+            {"task_id": "v2", "video_url": URL},
+            {"task_id": " V1 ", "video_url": URL},
+            {"task_id": "v2", "video_url": "nope"},
+            {"task_id": "v2", "video_url": URL},
+        ])
+        self.assertEqual([type(p).__name__ for p in parsed], ["VideoTask", "VideoTask", "InvalidTask", "InvalidTask", "InvalidTask"])
+        self.assertEqual((parsed[2].task_id, parsed[2].index), ("#2", 2))
+        self.assertIn("index 0", parsed[2].error)
+        self.assertIn("index 1", parsed[4].error)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            require_valid_tasks(parsed)
+
+    def test_invalid_ids_are_not_echoed(self) -> None:
+        parsed = parse_tasks([
+            {"task_id": "../../etc/passwd", "video_url": URL},
+            {"task_id": "x" * 500, "video_url": URL},
+            {"task_id": "ok-id", "video_url": "ftp://h/v.mp4?token=SECRET"},
+        ])
+        self.assertEqual([p.task_id for p in parsed], ["#0", "#1", "ok-id"])
+        self.assertNotIn("SECRET", parsed[2].error)
+        self.assertNotIn("passwd", parsed[0].error)
 
     def test_parse_tasks_isolates_invalid_records_in_place(self) -> None:
         parsed = parse_tasks([
@@ -94,8 +126,9 @@ class VideoMetadataTests(unittest.TestCase):
     def test_rejects_negative_values_and_survives_pickling(self) -> None:
         meta = VideoMetadata(path="v.mp4", duration_sec=1.5, fps=25, frame_count=37, width=64, height=48)
         self.assertEqual(pickle.loads(pickle.dumps(meta)), meta)  # crosses the process pool
-        with self.assertRaises(ValidationError):
-            VideoMetadata(path="v.mp4", duration_sec=-1, fps=25, frame_count=1, width=1, height=1)
+        for bad in ({"duration_sec": -1}, {"duration_sec": float("inf")}, {"fps": float("nan")}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                VideoMetadata(**{**meta.model_dump(), **bad})
 
 
 class AnalysisTests(unittest.TestCase):
@@ -135,7 +168,7 @@ class AnalysisTests(unittest.TestCase):
 
 class ResultTests(unittest.TestCase):
     def test_caption_result_requires_exactly_one_outcome(self) -> None:
-        for kwargs in ({}, {"text": "a", "error": "b"}):
+        for kwargs in ({}, {"text": "a", "error": "b"}, {"text": "  "}, {"error": ""}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValidationError):
                 CaptionResult(style="formal", **kwargs)
 
@@ -144,10 +177,21 @@ class ResultTests(unittest.TestCase):
         bad = CaptionResult(style="sarcastic", error="boom")
         self.assertEqual(VideoResult.from_captions("v", [ok]).status, "success")
         self.assertEqual(VideoResult.from_captions("v", [ok, bad]).status, "partial")
-        self.assertEqual(VideoResult.from_captions("v", [bad]).status, "failed")
+        all_failed = VideoResult.from_captions("v", [bad])
+        self.assertEqual((all_failed.status, all_failed.error), ("failed", "All caption styles failed"))
+        self.assertEqual(all_failed.captions, [bad])
+        self.assertIsNone(VideoResult.from_captions("v", [ok, bad]).error)
         self.assertEqual(VideoResult.failure("v", "oops").status, "failed")
-        with self.assertRaises(ValidationError):
-            VideoResult(task_id="v", status="success", captions=[ok, bad])
+        invalid = [
+            {"status": "success", "captions": [ok, bad]},
+            {"status": "failed", "captions": [bad]},
+            {"status": "failed", "captions": [bad], "error": " "},
+            {"status": "success", "captions": [ok], "error": "unexpected"},
+            {"status": "partial", "captions": [ok, bad], "error": "unexpected"},
+        ]
+        for kwargs in invalid:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValidationError):
+                VideoResult(task_id="v", **kwargs)
 
     def test_dump_results_omits_unset_fields(self) -> None:
         results = [

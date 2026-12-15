@@ -6,6 +6,7 @@ replaced by test doubles so these tests run offline.
 
 import json
 import os
+from urllib.error import HTTPError
 import tempfile
 import unittest
 from contextlib import chdir
@@ -13,10 +14,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import openai
+
 from video_captioning import cli as main
 from video_captioning import config as workflow_config
 from video_captioning.config import ConfigError, load_pipeline_config
 from video_captioning.models.prompts import load_prompt
+from video_captioning.models.types import ModelRequestError
 from video_captioning.preprocessing.options import PreprocessOptions, UploadMode
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
 
@@ -51,7 +56,11 @@ class FakeModelClient:
     async def _caption(self, system: str, user: str, **_kwargs: Any) -> str:
         self.caption_prompts.append(user)
         if self.kwargs.get("model") == "broken-model":
-            raise RuntimeError("caption backend down")
+            # Raw SDK/transport text must never reach results or logs.
+            request = httpx.Request("POST", "https://api.example.test/v1?key=sk-live-SECRET123")
+            raise ModelRequestError(
+                "Model API request failed: payload sk-live-SECRET123"
+            ) from openai.APIConnectionError(request=request)
         return f"caption via {self.kwargs.get('model')}"
 
 
@@ -82,7 +91,7 @@ class MainEntrypointTests(unittest.TestCase):
         for target, value in (
             ("video_captioning.cli.CONTAINER_INPUT_PATH", missing / "input" / "tasks.json"),
             ("video_captioning.cli.CONTAINER_OUTPUT_PATH", missing / "output" / "results.json"),
-            ("video_captioning.config.CONTAINER_CONFIG_PATH", missing / "config" / "pipeline.yaml"),
+            ("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", missing / "config" / "pipeline.yaml"),
             ("video_captioning.cli.configure_logging", MagicMock()),
             ("video_captioning.workflow.application.create_async_model_client", self._make_client),
             ("video_captioning.workflow.execution.StageWorkers.download", self._fake_download),
@@ -106,7 +115,7 @@ class MainEntrypointTests(unittest.TestCase):
     async def _fake_download(self, task, videos_dir, skip_download) -> Path:
         self.downloads.append((task.task_id, skip_download))
         if task.task_id in self.fail_task_ids:
-            raise RuntimeError("simulated download failure")
+            raise HTTPError(f"{task.video_url}?X-Goog-Signature=SECRET", 403, "Forbidden SECRET", None, None)
         return videos_dir / f"{task.task_id}.mp4"
 
     async def _fake_preprocess(self, task_id, video_path, options) -> PreprocessedVideo:
@@ -136,37 +145,42 @@ class MainEntrypointTests(unittest.TestCase):
                 {"task_id": "v2", "video_url": "https://example.test/b.mp4"},
             ],
         )
+        self.tasks_path = tasks_path
         config_path = self.tmp / name
         config_path.write_text(
             f"""
-input:
-  tasks: {tasks_path}
-  videos_dir: {self.tmp / 'videos'}
-  skip_download: false
-output:
-  path: {self.tmp / 'out' / 'results.json'}
-pipeline:
+preprocessing:
   strategy: smart
-  upload_mode: {upload_mode}
-  max_frames: 8
-vlm:
-  provider: openrouter
-  model: fake-vlm
-  prompt: detailed_chronological
-captions:
-  provider: openrouter
-  model: fake-caption
-  styles:
-    formal: {{}}
-    sarcastic:
-      model: {sarcastic_model}
-      temperature: 0.4
-    humorous_tech: {{}}
-    humorous_non_tech: {{}}
+  sampling:
+    max_frames: 8
+  encoding:
+    upload_mode: {upload_mode}
+inference:
+  analysis:
+    provider: openrouter
+    model: fake-vlm
+    prompt: detailed_chronological
+  captions:
+    provider: openrouter
+    model: fake-caption
+    styles:
+      formal: {{}}
+      sarcastic:
+        model: {sarcastic_model}
+        temperature: 0.4
+      humorous_tech: {{}}
+      humorous_non_tech: {{}}
 """,
             encoding="utf-8",
         )
         return config_path
+
+    def _run(self, config_path: Path, **kwargs: Any) -> None:
+        """Run the CLI with run-time paths inside the temporary directory."""
+        kwargs.setdefault("tasks", str(self.tasks_path))
+        kwargs.setdefault("output", str(self.tmp / "out" / "results.json"))
+        kwargs.setdefault("videos_dir", str(self.tmp / "videos"))
+        main.main(config=str(config_path), **kwargs)
 
     def _read_results(self, path: Path) -> list[dict[str, Any]]:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -177,7 +191,7 @@ captions:
     # -- tests ---------------------------------------------------------------
 
     def test_grid_mode_writes_results_to_configured_local_path(self) -> None:
-        main.main(config=str(self._write_config("grid")))
+        self._run(self._write_config("grid"))
 
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual([r["task_id"] for r in results], ["v1", "v2"])
@@ -206,7 +220,7 @@ captions:
         self.assertEqual(self.downloads, [("v1", False), ("v2", False)])
 
     def test_frames_mode_uses_individual_frames_and_frames_prompt(self) -> None:
-        main.main(config=str(self._write_config("frames")))
+        self._run(self._write_config("frames"))
 
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual([r["task_id"] for r in results], ["v1", "v2"])
@@ -222,10 +236,11 @@ captions:
 
     def test_failed_task_is_isolated_and_output_is_still_written(self) -> None:
         self.fail_task_ids = {"v1"}
-        main.main(config=str(self._write_config("grid")))
+        self._run(self._write_config("grid"))
 
         results = self._read_results(self.tmp / "out" / "results.json")
-        error = "RuntimeError: simulated download failure"
+        self.assertNotIn("SECRET", (self.tmp / "out" / "results.json").read_text(encoding="utf-8"))
+        error = "DownloadError: HTTP 403"
         self.assertEqual(results[0], {
             "task_id": "v1",
             "status": "failed",
@@ -240,7 +255,7 @@ captions:
         self.assertTrue(all(_captions(results[1]).values()))
 
     def test_single_style_failure_keeps_other_captions(self) -> None:
-        main.main(config=str(self._write_config("grid", sarcastic_model="broken-model")))
+        self._run(self._write_config("grid", sarcastic_model="broken-model"))
 
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual(results[0], {
@@ -248,15 +263,46 @@ captions:
             "status": "partial",
             "captions": [
                 {"style": "formal", "text": "caption via fake-caption"},
-                {"style": "sarcastic", "error": "RuntimeError: caption backend down"},
+                {"style": "sarcastic", "error": "ModelRequestError: connection error"},
             ],
         })
         self.assertEqual(results[1]["status"], "partial")
+        self.assertNotIn("SECRET", (self.tmp / "out" / "results.json").read_text(encoding="utf-8"))
+
+    def test_all_styles_failed_gives_task_error_and_keeps_style_details(self) -> None:
+        config_path = self._write_config(
+            "grid",
+            sarcastic_model="broken-model",
+            tasks=[{"task_id": "v1", "video_url": "https://example.test/a.mp4", "styles": ["sarcastic"]}],
+        )
+        self._run(config_path)
+
+        self.assertEqual(self._read_results(self.tmp / "out" / "results.json"), [{
+            "task_id": "v1",
+            "status": "failed",
+            "captions": [{"style": "sarcastic", "error": "ModelRequestError: connection error"}],
+            "error": "All caption styles failed",
+        }])
+
+    def test_empty_caption_text_is_a_style_error(self) -> None:
+        config_path = self._write_config("grid")
+        original = FakeModelClient._caption
+
+        async def blank_formal(client: FakeModelClient, system: str, user: str, **kwargs: Any) -> str:
+            text = await original(client, system, user, **kwargs)
+            return "   " if client.kwargs.get("model") == "fake-caption" else text
+
+        with patch.object(FakeModelClient, "_caption", blank_formal):
+            self._run(config_path)
+
+        first = self._read_results(self.tmp / "out" / "results.json")[0]
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual(first["captions"][0], {"style": "formal", "error": "EmptyCaption: model returned no text"})
 
     def test_analysis_not_matching_prompt_schema_fails_task_before_captions(self) -> None:
         config_path = self._write_config("grid")
         with patch.object(FakeModelClient, "__init__", _init_with_vlm_response('{"summary": "wrong shape"}')):
-            main.main(config=str(config_path))
+            self._run(config_path)
 
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual([r["status"] for r in results], ["failed", "failed"])
@@ -269,19 +315,22 @@ captions:
             tasks=[
                 {"task_id": "../escape", "video_url": "https://example.test/a.mp4"},
                 {"task_id": "ok1", "video_url": "https://example.test/b.mp4", "styles": ["formal"]},
-                {"task_id": "bad-url", "video_url": "ftp://example.test/c.mp4"},
+                {"task_id": "bad-url", "video_url": "ftp://example.test/c.mp4?token=SECRET"},
                 {"task_id": "nostyle", "video_url": "https://example.test/d.mp4", "styles": ["no_such_style"]},
                 "not an object",
+                {"task_id": " OK1 ", "video_url": "https://example.test/other.mp4", "styles": ["formal"]},
             ],
         )
-        main.main(config=str(config_path))
+        self._run(config_path)
 
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual(
             [(r["task_id"], r["status"]) for r in results],
-            [("../escape", "failed"), ("ok1", "success"), ("bad-url", "failed"),
-             ("nostyle", "failed"), ("#4", "failed")],
+            [("#0", "failed"), ("ok1", "success"), ("bad-url", "failed"),
+             ("nostyle", "failed"), ("#4", "failed"), ("#5", "failed")],
         )
+        self.assertIn("duplicate of the task at index 1", results[5]["error"])
+        self.assertNotIn("SECRET", (self.tmp / "out" / "results.json").read_text(encoding="utf-8"))
         self.assertIn("task_id", results[0]["error"])
         self.assertIn("video_url", results[2]["error"])
         self.assertEqual(results[3]["captions"][0]["style"], "no_such_style")
@@ -303,7 +352,7 @@ captions:
         with (
             patch("video_captioning.cli.CONTAINER_INPUT_PATH", container_input),
             patch("video_captioning.cli.CONTAINER_OUTPUT_PATH", container_output),
-            patch("video_captioning.config.CONTAINER_CONFIG_PATH", mounted_config),
+            patch("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", mounted_config),
         ):
             main.main()  # default --config: mounted /config/pipeline.yaml must win
 
@@ -329,9 +378,13 @@ captions:
         with (
             chdir(self.tmp),
             patch("video_captioning.cli._project_root", return_value=self.tmp),
-            patch("video_captioning.config.CONTAINER_CONFIG_PATH", mounted_config),
+            patch("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", mounted_config),
         ):
-            main.main(config="config/pipeline.yaml")
+            main.main(
+                config="config/pipeline.yaml",
+                tasks=str(self.tasks_path),
+                output=str(self.tmp / "out" / "results.json"),
+            )
         self.assertEqual(self._vlm_client().generate_from_frame_grids.await_count, 2)
 
 
@@ -356,7 +409,7 @@ class ConfigPathResolutionTests(unittest.TestCase):
             previous_cwd = os.getcwd()
             os.chdir(other_cwd)
             try:
-                with patch("video_captioning.config.CONTAINER_CONFIG_PATH", root / "absent.yaml"):
+                with patch("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", root / "absent.yaml"):
                     resolved = workflow_config.resolve_config_path(
                         None, root
                     )
@@ -366,13 +419,24 @@ class ConfigPathResolutionTests(unittest.TestCase):
 
     def test_example_config_is_valid(self) -> None:
         cfg = load_pipeline_config(PROJECT_ROOT / "config" / "pipeline.example.yaml", project_root=PROJECT_ROOT)
-        self.assertIn(cfg.pipeline.preprocessing.upload_mode, {"grid", "frames"})
-        self.assertFalse(cfg.input.skip_download)
-        self.assertEqual(cfg.output.path, PROJECT_ROOT / "output" / "results.json")
+        self.assertEqual(cfg.preprocessing.encoding.upload_mode, "grid")
+        self.assertEqual(cfg.inference.captions.configured_styles(), STYLES)
 
     def test_repository_configs_are_valid(self) -> None:
         cfg = load_pipeline_config(PROJECT_ROOT / "config" / "pipeline.yaml", project_root=PROJECT_ROOT)
-        self.assertIn(cfg.pipeline.preprocessing.upload_mode, {"grid", "frames"})
+        self.assertEqual(cfg.preprocessing.encoding.upload_mode, "frames")
+        self.assertEqual(cfg.inference.captions.model_for_style("sarcastic").provider, "openrouter")
+
+    def test_cli_defaults_use_container_paths_only_when_present(self) -> None:
+        root = Path("/project")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            absent = Path(tmpdir) / "absent"
+            with (
+                patch("video_captioning.cli.CONTAINER_INPUT_PATH", absent / "tasks.json"),
+                patch("video_captioning.cli.CONTAINER_OUTPUT_PATH", absent / "results.json"),
+            ):
+                self.assertEqual(main._default_tasks_path(root), root / "input" / "tasks.json")
+                self.assertEqual(main._default_output_path(root), root / "output" / "results.json")
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
 # Runtime contract (see README "Running"):
-#   /input/tasks.json      -> tasks (overrides input.tasks)
-#   /output/results.json   -> results (when /output is mounted)
+#   /input/tasks.json      -> default --tasks when present
+#   /output/results.json   -> default --output when /output is mounted
 #   /config/pipeline.yaml  -> optional mounted config (overrides the baked one)
 # API keys are NOT baked into the image; pass them at runtime, e.g.
 #   docker run --env-file credentials/.env ...   or   -e OPENROUTER_API_KEY -e FIREWORKS_API_KEY

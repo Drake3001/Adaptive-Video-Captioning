@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Annotated, Any
-from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 
 TASK_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 """Task ids become file names (``videos/{task_id}.mp4``), so path separators are rejected."""
+
+_TASK_ID_RE = re.compile(TASK_ID_PATTERN)
+_HTTP_URL = TypeAdapter(HttpUrl)
 
 StyleName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -26,10 +38,17 @@ class VideoTask(BaseModel):
     @field_validator("video_url")
     @classmethod
     def _check_url(cls, value: str) -> str:
+        """Validate with Pydantic's HTTP(S) URL rules but keep the original string.
+
+        The normalised form may re-encode the path or query, which would break
+        signed URLs, so only the stripped input is stored and later downloaded.
+        """
         value = value.strip()
-        parsed = urlparse(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("video_url must be an absolute http(s) URL")
+        try:
+            _HTTP_URL.validate_python(value)
+        except ValidationError as error:
+            reason = error.errors(include_url=False)[0]["msg"]
+            raise ValueError(f"video_url must be an absolute http(s) URL ({reason})") from None
         return value
 
     @field_validator("styles")
@@ -67,14 +86,35 @@ def parse_tasks(data: Any) -> list[VideoTask | InvalidTask]:
         raise ValueError("Input JSON must be a list of task objects")
 
     parsed: list[VideoTask | InvalidTask] = []
+    first_index: dict[str, int] = {}
     for index, item in enumerate(data):
         try:
-            parsed.append(VideoTask.model_validate(item))
+            task = VideoTask.model_validate(item)
         except ValidationError as error:
-            raw_id = item.get("task_id") if isinstance(item, dict) else None
-            task_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else f"#{index}"
-            parsed.append(InvalidTask(index=index, task_id=task_id, error=_describe(error)))
+            parsed.append(InvalidTask(index=index, task_id=_safe_task_id(item, index), error=_describe(error)))
+            continue
+        # Ids name the downloaded file, so compare case-insensitively (case-folding filesystems).
+        key = task.task_id.casefold()
+        if key in first_index:
+            parsed.append(
+                InvalidTask(
+                    index=index,
+                    task_id=f"#{index}",
+                    error=f"task_id: duplicate of the task at index {first_index[key]}",
+                )
+            )
+            continue
+        first_index[key] = index
+        parsed.append(task)
     return parsed
+
+
+def _safe_task_id(item: Any, index: int) -> str:
+    """Echo the raw id only when it is itself valid; otherwise use the position."""
+    raw_id = item.get("task_id") if isinstance(item, dict) else None
+    if isinstance(raw_id, str) and _TASK_ID_RE.fullmatch(raw_id.strip()):
+        return raw_id.strip()
+    return f"#{index}"
 
 
 def require_valid_tasks(entries: Sequence[VideoTask | InvalidTask]) -> list[VideoTask]:

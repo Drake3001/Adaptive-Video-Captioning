@@ -48,6 +48,11 @@ def resolve_video_path(task: VideoTask, videos_dir: Path, skip_download: bool) -
     return path
 
 
+def _log_target(url: str, output_path: Path) -> dict[str, str]:
+    """Loggable description of a download: host and local file, never the full URL."""
+    return {"host": urlparse(url).hostname or "unknown", "path": str(output_path)}
+
+
 def download_video(
     url: str,
     videos_dir: str | Path = "videos",
@@ -61,7 +66,7 @@ def download_video(
         filename = Path(urlparse(url).path).name or "video.mp4"
 
     output_path = directory / filename
-    log.info("downloading_video", url=url, path=str(output_path))
+    log.info("downloading_video", **_log_target(url, output_path))
 
     with urlopen(url) as response, output_path.open("wb") as f:
         while chunk := response.read(CHUNK_SIZE):

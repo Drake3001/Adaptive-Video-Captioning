@@ -1,45 +1,43 @@
-# Minimal pipeline configuration for `uv run run --config <file>`.
-# Copy to config/pipeline.yaml (or mount at /config/pipeline.yaml in Docker) and adjust.
-# API keys never go here: they come from the environment / credentials/.env
-# (OPENROUTER_API_KEY, FIREWORKS_API_KEY). Omitted keys fall back to built-in defaults.
+# Minimal pipeline configuration. Every key is optional; omitted keys use the
+# built-in defaults (see docs/configuration.md). Unknown keys are rejected.
+#
+# This file holds processing settings only:
+#   - tasks, output and video paths are CLI arguments (`--tasks`, `--output`,
+#     `--videos_dir`, `--skip_download`);
+#   - API keys come from the environment or credentials/.env
+#     (OPENROUTER_API_KEY, FIREWORKS_API_KEY), never from YAML.
+# Validating this file needs no API keys.
 
-input:
-  tasks: input/tasks.json        # replaced by /input/tasks.json when it exists (container)
-  videos_dir: videos
-  skip_download: false           # true -> expect videos/{task_id}.<ext> to exist already
+preprocessing:
+  strategy: smart                  # smart (FFmpeg, change-based) | naive (OpenCV, fixed rate)
+  sampling:
+    max_frames: 32                 # cap on selected frames; null disables
+  encoding:
+    upload_mode: grid              # grid (contact sheets) | frames (individual JPEGs)
 
-output:
-  path: output/results.json      # replaced by /output/results.json when /output exists
+inference:
+  analysis:
+    provider: openrouter           # openrouter | fireworks; null -> env MODEL_PROVIDER
+    model: null                    # null -> env OPENROUTER_MODEL / FIREWORKS_MODEL
+    max_tokens: 8192
+    prompt: detailed_chronological # frames mode switches to detailed_chronological_frames
+  captions:
+    provider: openrouter
+    model: null
+    max_tokens: 2048
+    styles:                        # null -> all caption styles
+      - formal
+      - sarcastic
+      - humorous_tech
+      - humorous_non_tech
+    # Per-style overrides: use a mapping instead of the list, e.g.
+    # styles:
+    #   formal: {}                 # inherit everything from `captions`
+    #   sarcastic:
+    #     model: YOUR_MODEL
+    #     temperature: 0.4
 
-pipeline:
-  strategy: smart                # smart | naive
-  upload_mode: grid              # grid (frame grids) | frames (individual frames)
-  max_frames: 32
-  concurrency:
-    max_download_workers: 2
-    max_preprocess_workers: null # null -> min(tasks, cpu_count)
-    max_inference_workers: 3
-
-vlm:
-  provider: openrouter           # openrouter | fireworks; null -> env MODEL_PROVIDER
-  model: null                    # null -> env OPENROUTER_MODEL / FIREWORKS_MODEL
-  max_tokens: 8192
-  prompt: detailed_chronological # prompts/video_analysis/*.md (frames mode uses *_frames variant)
-
-captions:
-  provider: openrouter
-  model: null
-  max_tokens: 2048
-  styles:                        # null -> all caption_generation styles
-    - formal
-    - sarcastic
-    - humorous_tech
-    - humorous_non_tech
-
-# Per-style overrides: replace the list above with a mapping, e.g.
-#  styles:
-#    formal: {}                  # inherit the captions block
-#    sarcastic:
-#      provider: openrouter
-#      model: YOUR_MODEL
-#      temperature: 0.4
+execution:
+  max_download_workers: 2
+  max_preprocess_workers: null     # null -> min(task count, CPU count)
+  max_inference_workers: 3

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from video_captioning.io.download import resolve_video_path
 from video_captioning.preprocessing.api import preprocess
 from video_captioning.preprocessing.options import PreprocessOptions
@@ -15,11 +17,14 @@ from video_captioning.preprocessing.types import PreprocessedVideo
 from video_captioning.schemas import VideoTask
 
 
-@dataclass(frozen=True)
-class ConcurrencyConfig:
-    max_download_workers: int = 2
-    max_preprocess_workers: int | None = None
-    max_inference_workers: int = 3
+class ConcurrencyConfig(BaseModel):
+    """Stage limits; ``max_preprocess_workers=None`` uses min(tasks, CPU count)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_download_workers: int = Field(2, ge=1)
+    max_preprocess_workers: int | None = Field(None, ge=1)
+    max_inference_workers: int = Field(3, ge=1)
 
     def preprocess_workers(self, num_tasks: int) -> int:
         return self.max_preprocess_workers or min(num_tasks, os.cpu_count() or 2)

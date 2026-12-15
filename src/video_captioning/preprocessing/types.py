@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,11 +14,25 @@ __all__ = [
     "PreprocessedVideo",
     "PreprocessingError",
     "VideoMetadata",
+    "metric",
 ]
 
 
 class PreprocessingError(Exception):
     """Raised for any unrecoverable failure in the preprocessing stage."""
+
+
+def metric(value: object) -> float:
+    """Reader-reported number, or ``0.0`` when unknown (missing, negative, NaN or infinite).
+
+    OpenCV reports unknown counts as ``-1`` or garbage and ffprobe may omit or
+    mangle fields; ``0`` lets the existing fallbacks (e.g. fps from duration) apply.
+    """
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return number if math.isfinite(number) and number > 0 else 0.0
 
 
 @dataclass

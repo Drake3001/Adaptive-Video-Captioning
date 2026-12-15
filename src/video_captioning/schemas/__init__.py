@@ -12,6 +12,7 @@ from video_captioning.schemas.analysis import (
     validate_analysis,
 )
 from video_captioning.schemas.result import (
+    ALL_STYLES_FAILED,
     CaptionResult,
     TaskStatus,
     VideoResult,
@@ -22,6 +23,7 @@ from video_captioning.schemas.task import InvalidTask, VideoTask, parse_tasks, r
 from video_captioning.schemas.video import VideoMetadata
 
 __all__ = [
+    "ALL_STYLES_FAILED",
     "ANALYSIS_SCHEMAS",
     "AnalysisValidationError",
     "CaptionResult",

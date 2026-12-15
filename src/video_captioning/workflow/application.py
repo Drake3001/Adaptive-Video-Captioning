@@ -1,8 +1,9 @@
 """Bind the validated application settings to the caption workflow."""
 
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
-from video_captioning.config import AppConfig, ModelStageConfig
+from video_captioning.config import ModelStageConfig, PipelineConfig
 from video_captioning.models.api import create_async_model_client
 from video_captioning.models.caption_generation import list_caption_styles
 from video_captioning.models.client import AsyncModelClient
@@ -15,8 +16,8 @@ FRAME_PROMPT_MAP = {
 }
 
 
-def _make_styles_resolver(cfg: AppConfig) -> Callable[[VideoTask], list[str]]:
-    default_styles = cfg.captions.configured_styles() or list_caption_styles()
+def _make_styles_resolver(cfg: PipelineConfig) -> Callable[[VideoTask], list[str]]:
+    default_styles = cfg.inference.captions.configured_styles() or list_caption_styles()
 
     def _resolve_styles(task: VideoTask) -> list[str]:
         return list(task.styles) if task.styles is not None else list(default_styles)
@@ -24,8 +25,8 @@ def _make_styles_resolver(cfg: AppConfig) -> Callable[[VideoTask], list[str]]:
     return _resolve_styles
 
 
-def _caption_params_for_style(cfg: AppConfig, style: str) -> CaptionParams:
-    model_cfg = cfg.captions.model_for_style(style)
+def _caption_params_for_style(cfg: PipelineConfig, style: str) -> CaptionParams:
+    model_cfg = cfg.inference.captions.model_for_style(style)
     return CaptionParams(
         temperature=model_cfg.temperature,
         max_tokens=model_cfg.max_tokens,
@@ -33,17 +34,17 @@ def _caption_params_for_style(cfg: AppConfig, style: str) -> CaptionParams:
     )
 
 
-def _build_caption_clients(cfg: AppConfig) -> dict[str, AsyncModelClient]:
+def _build_caption_clients(cfg: PipelineConfig) -> dict[str, AsyncModelClient]:
     client_cache: dict[ModelStageConfig, AsyncModelClient] = {}
     clients: dict[str, AsyncModelClient] = {}
 
     known_styles = set(list_caption_styles())
-    configured = cfg.captions.configured_styles()
+    configured = cfg.inference.captions.configured_styles()
     style_names = set(configured or known_styles)
     style_names.update(known_styles)
 
     for style in style_names:
-        model_cfg = cfg.captions.model_for_style(style)
+        model_cfg = cfg.inference.captions.model_for_style(style)
         if model_cfg not in client_cache:
             client_cache[model_cfg] = _create_stage_client(model_cfg)
         clients[style] = client_cache[model_cfg]
@@ -61,17 +62,26 @@ def _create_stage_client(model_cfg: ModelStageConfig) -> AsyncModelClient:
     )
 
 
-def _resolve_analysis_prompt(cfg: AppConfig) -> Prompt:
-    prompt_name = cfg.vlm.prompt
-    if cfg.pipeline.preprocessing.upload_mode == "frames":
+def _resolve_analysis_prompt(cfg: PipelineConfig) -> Prompt:
+    prompt_name = cfg.inference.analysis.prompt
+    if cfg.preprocessing.encoding.upload_mode == "frames":
         prompt_name = FRAME_PROMPT_MAP.get(prompt_name, prompt_name)
     return load_prompt(prompt_name)
 
 
 async def caption_videos(
-    cfg: AppConfig, tasks: Sequence[VideoTask | InvalidTask]
+    cfg: PipelineConfig,
+    tasks: Sequence[VideoTask | InvalidTask],
+    *,
+    videos_dir: Path,
+    skip_download: bool = False,
 ) -> list[VideoResult]:
-    """Caption every task; invalid input records become ``failed`` results in place."""
+    """Caption every task; invalid input records become ``failed`` results in place.
+
+    ``videos_dir`` holds downloads (or, with ``skip_download``, existing local files
+    named ``{task_id}{ext}``). Model clients are created here, so API keys are only
+    needed when tasks are actually processed.
+    """
     resolve_styles = _make_styles_resolver(cfg)
     valid = [task for task in tasks if isinstance(task, VideoTask)]
 
@@ -79,15 +89,15 @@ async def caption_videos(
     if valid:
         processed = await run_workflow_tasks(
             valid,
-            vlm_client=_create_stage_client(cfg.vlm.model),
+            vlm_client=_create_stage_client(cfg.inference.analysis.stage()),
             caption_clients=_build_caption_clients(cfg),
             caption_params_for_style=lambda style: _caption_params_for_style(cfg, style),
             analysis_prompt=_resolve_analysis_prompt(cfg),
-            videos_dir=cfg.input.videos_dir,
+            videos_dir=videos_dir,
             styles_resolver=resolve_styles,
-            config=cfg.pipeline.concurrency,
-            options=cfg.pipeline.preprocessing,
-            skip_download=cfg.input.skip_download,
+            config=cfg.execution,
+            options=cfg.preprocess_options,
+            skip_download=skip_download,
         )
 
     results = iter(processed)

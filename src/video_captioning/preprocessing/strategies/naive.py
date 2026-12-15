@@ -22,6 +22,7 @@ from video_captioning.preprocessing.types import (
     PreprocessedVideo,
     PreprocessingError,
     VideoMetadata,
+    metric,
 )
 
 log = structlog.get_logger(__name__)
@@ -36,10 +37,10 @@ def read_metadata(video_path: Path) -> VideoMetadata:
     if not cap.isOpened():
         raise PreprocessingError(f"Could not open video: {video_path}")
     try:
-        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        fps = metric(cap.get(cv2.CAP_PROP_FPS))
+        frame_count = int(metric(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        width = int(metric(cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+        height = int(metric(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
         duration = frame_count / fps if fps > 0 else 0.0
         return VideoMetadata(
             path=str(video_path),

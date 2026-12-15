@@ -16,6 +16,9 @@ log = structlog.get_logger(__name__)
 
 CONTAINER_INPUT_PATH = Path("/input/tasks.json")
 CONTAINER_OUTPUT_PATH = Path("/output/results.json")
+DEFAULT_TASKS_PATH = Path("input/tasks.json")
+DEFAULT_OUTPUT_PATH = Path("output/results.json")
+DEFAULT_VIDEOS_DIR = Path("videos")
 
 
 def _project_root() -> Path:
@@ -25,20 +28,49 @@ def _project_root() -> Path:
     return Path.cwd()
 
 
-def main(config: str | None = None) -> None:
-    """Run the caption workflow (default config: config/pipeline.yaml).
+def _default_tasks_path(project_root: Path) -> Path:
+    if CONTAINER_INPUT_PATH.is_file():
+        return CONTAINER_INPUT_PATH
+    return project_root / DEFAULT_TASKS_PATH
 
-    Without --config, a mounted /config/pipeline.yaml takes precedence.
-    An existing /input/tasks.json replaces input.tasks; if /output exists,
-    results are written to /output/results.json.
+
+def _default_output_path(project_root: Path) -> Path:
+    if CONTAINER_OUTPUT_PATH.parent.is_dir():
+        return CONTAINER_OUTPUT_PATH
+    return project_root / DEFAULT_OUTPUT_PATH
+
+
+def main(
+    config: str | None = None,
+    tasks: str | None = None,
+    output: str | None = None,
+    videos_dir: str | None = None,
+    skip_download: bool = False,
+) -> None:
+    """Caption the videos listed in a tasks file.
+
+    Args:
+        config: Pipeline YAML. Default: a mounted /config/pipeline.yaml, else
+            config/pipeline.yaml. An explicit path must exist.
+        tasks: Tasks JSON. Default: /input/tasks.json if present, else input/tasks.json.
+        output: Results JSON. Default: /output/results.json if /output exists,
+            else output/results.json.
+        videos_dir: Download directory (or location of local videos). Default: videos/.
+        skip_download: Use existing videos_dir/{task_id}{ext} files instead of downloading.
+
+    Default paths are relative to the project root; explicit paths to the current directory.
     """
     configure_logging()
-    cfg = load_pipeline_config(Path(config) if config is not None else None, project_root=_project_root())
-    tasks_path = CONTAINER_INPUT_PATH if CONTAINER_INPUT_PATH.is_file() else cfg.input.tasks
-    output_path = CONTAINER_OUTPUT_PATH if CONTAINER_OUTPUT_PATH.parent.is_dir() else cfg.output.path
+    project_root = _project_root()
+    cfg = load_pipeline_config(Path(config) if config is not None else None, project_root=project_root)
+    tasks_path = Path(tasks) if tasks is not None else _default_tasks_path(project_root)
+    output_path = Path(output) if output is not None else _default_output_path(project_root)
+    videos_path = Path(videos_dir) if videos_dir is not None else project_root / DEFAULT_VIDEOS_DIR
 
-    tasks = load_input(tasks_path)
-    results = asyncio.run(caption_videos(cfg, tasks))
+    entries = load_input(tasks_path)
+    results = asyncio.run(
+        caption_videos(cfg, entries, videos_dir=videos_path, skip_download=skip_download)
+    )
     write_json(dump_results(results), output_path)
     log.info(
         "workflow_complete",

@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 from video_captioning.models import generate_from_frame_grids, generate_text
 from video_captioning.models.api import create_model_client
 from video_captioning.models.config import ModelConfigError, load_model_config
+from video_captioning.models.settings import ModelSettings
 from video_captioning.models.messages import (
     build_frame_grids_context,
     build_frame_grids_messages,
@@ -37,12 +38,12 @@ class ModelClientConfigTests(unittest.TestCase):
     def test_missing_api_key_raises_clear_error(self) -> None:
         with patch.dict(os.environ, {"MODEL_PROVIDER": "openrouter", "OPENROUTER_MODEL": "test"}, clear=True):
             with self.assertRaisesRegex(ModelConfigError, "OPENROUTER_API_KEY"):
-                load_model_config()
+                load_model_config(settings=ModelSettings(_env_file=None))
 
     def test_unknown_provider_raises_clear_error(self) -> None:
         with patch.dict(os.environ, {"MODEL_PROVIDER": "unknown"}, clear=True):
-            with self.assertRaisesRegex(ModelConfigError, "Unsupported MODEL_PROVIDER"):
-                load_model_config()
+            with self.assertRaisesRegex(ModelConfigError, "Unsupported model provider"):
+                load_model_config(settings=ModelSettings(_env_file=None))
 
 
 class ModelClientRequestTests(unittest.TestCase):

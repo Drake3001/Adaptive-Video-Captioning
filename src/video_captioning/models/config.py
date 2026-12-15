@@ -1,12 +1,26 @@
-import os
-from dataclasses import dataclass
+"""Resolve a model client configuration from explicit values and :class:`ModelSettings`."""
 
-from dotenv import find_dotenv, load_dotenv
+from dataclasses import dataclass, field
 
-DEFAULT_PROVIDER = "openrouter"
-DEFAULT_TIMEOUT_SECONDS = 60.0
-DEFAULT_TEMPERATURE = 0.7
-DEFAULT_MAX_TOKENS = 512
+from video_captioning.models.settings import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_PROVIDER,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TIMEOUT_SECONDS,
+    ModelSettings,
+)
+
+__all__ = [
+    "DEFAULT_MAX_TOKENS",
+    "DEFAULT_PROVIDER",
+    "DEFAULT_TEMPERATURE",
+    "DEFAULT_TIMEOUT_SECONDS",
+    "PROVIDER_DEFAULTS",
+    "SUPPORTED_PROVIDERS",
+    "ModelConfig",
+    "ModelConfigError",
+    "load_model_config",
+]
 
 PROVIDER_DEFAULTS = {
     "openrouter": {
@@ -20,8 +34,7 @@ PROVIDER_DEFAULTS = {
         "model_env": "FIREWORKS_MODEL",
     },
 }
-
-_ENV_LOADED = False
+SUPPORTED_PROVIDERS = tuple(sorted(PROVIDER_DEFAULTS))
 
 
 class ModelConfigError(ValueError):
@@ -31,44 +44,12 @@ class ModelConfigError(ValueError):
 @dataclass(frozen=True)
 class ModelConfig:
     provider: str
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
     base_url: str
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     temperature: float = DEFAULT_TEMPERATURE
     max_tokens: int = DEFAULT_MAX_TOKENS
-
-
-def _ensure_env_loaded() -> None:
-    global _ENV_LOADED
-    if not _ENV_LOADED:
-        path = find_dotenv(filename="credentials/.env") or find_dotenv(
-            filename="credentials/.env", usecwd=True
-        )
-        load_dotenv(path)
-        _ENV_LOADED = True
-
-
-def _read_float_env(name: str, default: float) -> float:
-    value = os.getenv(name)
-    if value is None or value == "":
-        return default
-
-    try:
-        return float(value)
-    except ValueError as error:
-        raise ModelConfigError(f"{name} must be a number") from error
-
-
-def _read_int_env(name: str, default: int) -> int:
-    value = os.getenv(name)
-    if value is None or value == "":
-        return default
-
-    try:
-        return int(value)
-    except ValueError as error:
-        raise ModelConfigError(f"{name} must be an integer") from error
 
 
 def load_model_config(
@@ -79,34 +60,35 @@ def load_model_config(
     timeout_seconds: float | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    *,
+    settings: ModelSettings | None = None,
 ) -> ModelConfig:
-    """Load model client settings from overrides and `credentials/.env`."""
-    _ensure_env_loaded()
+    """Combine explicit values with environment settings; explicit values win."""
+    settings = settings or ModelSettings.load()
 
-    provider_name = (provider or os.getenv("MODEL_PROVIDER") or DEFAULT_PROVIDER).strip().lower()
+    provider_name = (provider or settings.model_provider or DEFAULT_PROVIDER).strip().lower()
     provider_defaults = PROVIDER_DEFAULTS.get(provider_name)
     if provider_defaults is None:
-        supported = ", ".join(sorted(PROVIDER_DEFAULTS))
         raise ModelConfigError(
-            f"Unsupported MODEL_PROVIDER '{provider_name}'. Supported providers: {supported}"
+            f"Unsupported model provider '{provider_name}'. "
+            f"Supported providers: {', '.join(SUPPORTED_PROVIDERS)}"
         )
 
-    api_key_env = provider_defaults["api_key_env"]
-    model_env = provider_defaults["model_env"]
-
-    resolved_api_key = api_key or os.getenv(api_key_env)
+    secret = settings.api_key_for(provider_name)
+    resolved_api_key = api_key or (secret.get_secret_value() if secret else None)
     if not resolved_api_key:
-        raise ModelConfigError(f"Missing API key. Set {api_key_env} in credentials/.env")
+        raise ModelConfigError(
+            f"Missing API key. Set {provider_defaults['api_key_env']} in the environment "
+            "or credentials/.env"
+        )
 
-    resolved_model = model or os.getenv(model_env)
+    resolved_model = model or settings.model_for(provider_name)
     if not resolved_model:
-        raise ModelConfigError(f"Missing model name. Set {model_env} in credentials/.env")
+        raise ModelConfigError(
+            f"Missing model name. Set it in the pipeline config or {provider_defaults['model_env']}"
+        )
 
-    resolved_base_url = (
-        base_url
-        or os.getenv("MODEL_BASE_URL")
-        or provider_defaults["base_url"]
-    )
+    resolved_base_url = base_url or settings.model_base_url or provider_defaults["base_url"]
 
     return ModelConfig(
         provider=provider_name,
@@ -115,11 +97,7 @@ def load_model_config(
         base_url=resolved_base_url.rstrip("/"),
         timeout_seconds=timeout_seconds
         if timeout_seconds is not None
-        else _read_float_env("MODEL_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS),
-        temperature=temperature
-        if temperature is not None
-        else _read_float_env("MODEL_TEMPERATURE", DEFAULT_TEMPERATURE),
-        max_tokens=max_tokens
-        if max_tokens is not None
-        else _read_int_env("MODEL_MAX_TOKENS", DEFAULT_MAX_TOKENS),
+        else settings.model_timeout_seconds,
+        temperature=temperature if temperature is not None else settings.model_temperature,
+        max_tokens=max_tokens if max_tokens is not None else settings.model_max_tokens,
     )

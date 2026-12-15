@@ -31,9 +31,15 @@ and captioning. Model calls may incur charges.
 uv run run --config config/pipeline.example.yaml
 ```
 
-Running `uv run run` without arguments uses the team's local
-`config/pipeline.yaml`. It expects videos already in `videos/` for the tasks
-in `input/tasks2.json` and requires both Fireworks and OpenRouter API keys.
+The YAML holds processing settings only. Tasks, output and video locations
+are CLI arguments (defaults: `input/tasks.json`, `output/results.json`,
+`videos/`). The team's `config/pipeline.yaml` uses Fireworks and OpenRouter
+and expects already downloaded videos:
+
+```bash
+uv run run --config config/pipeline.yaml --tasks input/tasks2.json \
+  --output output/output48_frames_shop.json --skip_download
+```
 
 The input is a JSON array, for example:
 
@@ -60,8 +66,11 @@ The result is a JSON array in input order:
 
 `status` is `success` (every style has `text`), `partial` (some styles have
 `error`) or `failed` (no caption; the task-level `error` explains why).
-Choose `pipeline.upload_mode: grid` for JPEG contact sheets or `frames` for
-individual JPEGs.
+Choose `preprocessing.encoding.upload_mode: grid` for JPEG contact sheets or
+`frames` for individual JPEGs. Error texts in results and logs are short
+categories (for example `DownloadError: HTTP 403`); URLs, query strings,
+provider payloads and keys are never copied into them. Task IDs must be unique
+(case-insensitively); later duplicates fail without being processed.
 
 ### Docker
 
@@ -74,7 +83,7 @@ docker run --rm --env-file credentials/.env \
 ```
 
 With these mounts, the container reads `/input/tasks.json` and writes
-`/output/results.json`. The optional config mount must contain `pipeline.yaml`;
+`/output/results.json` (explicit `--tasks`/`--output` arguments override them). The optional config mount must contain `pipeline.yaml`;
 otherwise the default uses the example config installed at `/app/config/pipeline.yaml`.
 Pass keys at runtime (`--env-file` or `-e OPENROUTER_API_KEY -e FIREWORKS_API_KEY`);
 do not use `--build-arg` or `ENV` for secrets, as they can persist in image layers.

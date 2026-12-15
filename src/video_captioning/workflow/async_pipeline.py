@@ -14,6 +14,7 @@ from video_captioning.models.prompts import Prompt
 from video_captioning.models.response_parsing import parse_json_from_model_response
 from video_captioning.preprocessing.options import PreprocessOptions
 from video_captioning.schemas import CaptionResult, VideoResult, VideoTask, validate_analysis
+from video_captioning.workflow.errors import public_error
 from video_captioning.workflow.execution import ConcurrencyConfig, StageWorkers, run_ordered_tasks
 
 log = structlog.get_logger(__name__)
@@ -26,10 +27,6 @@ class CaptionParams:
     temperature: float | None = None
     max_tokens: int | None = None
     timeout_seconds: float | None = None
-
-
-def describe_error(error: BaseException) -> str:
-    return f"{type(error).__name__}: {error}"
 
 
 async def run_workflow_task(
@@ -98,8 +95,11 @@ async def run_workflow_task(
                     timeout_seconds=params.timeout_seconds,
                 )
         except Exception as error:
-            log.error("caption_failed", task_id=task_id, style=style, error=describe_error(error))
-            return CaptionResult(style=style, error=describe_error(error))
+            log.error("caption_failed", task_id=task_id, style=style, error=public_error(error))
+            return CaptionResult(style=style, error=public_error(error))
+        if not text.strip():
+            log.error("caption_failed", task_id=task_id, style=style, error="EmptyCaption")
+            return CaptionResult(style=style, error="EmptyCaption: model returned no text")
         return CaptionResult(style=style, text=text)
 
     captions = await asyncio.gather(*(_caption(style) for style in styles))
@@ -143,8 +143,9 @@ async def run_workflow_tasks(
     """
 
     def default_on_error(task: VideoTask, error: Exception) -> VideoResult:
-        log.error("workflow_task_failed", task_id=task.task_id, error=describe_error(error))
-        return VideoResult.failure(task.task_id, describe_error(error), styles_resolver(task))
+        message = public_error(error)
+        log.error("workflow_task_failed", task_id=task.task_id, error=message)
+        return VideoResult.failure(task.task_id, message, styles_resolver(task))
 
     async def run_one(task: VideoTask, workers: StageWorkers) -> VideoResult:
         return await run_workflow_task(

@@ -33,7 +33,9 @@ All implementation code is in `src/video_captioning/`.
 |--------|----------------|
 | `cli.py`, `__main__.py` | Entry points, local/container path precedence, reading tasks and writing results |
 | `schemas/` | Pydantic contracts at the boundaries: `VideoTask`, `VideoMetadata`, per-prompt analysis models, `VideoResult`/`CaptionResult`; depends only on pydantic |
-| `config.py` | YAML defaults, validation, model overrides and path resolution |
+| `config/` | Typed YAML (`PipelineConfig`: `preprocessing.sampling/encoding`, `inference.analysis/captions` with per-style overrides, `execution`), validation and config-file resolution; no paths, no secrets |
+| `models/settings.py` | `ModelSettings` (pydantic-settings): provider keys as `SecretStr` and client fallbacks from the environment / `credentials/.env` |
+| `workflow/errors.py` | Converts exceptions into short, redacted `Category: detail` messages for results, reports and logs |
 | `io/` | JSON input and output, video download and local lookup, report viewer and optional Drive upload |
 | `preprocessing/` | Typed options and result, selection of `naive` or `smart`, shared image encoding |
 | `preprocessing/strategies/` | Fixed-rate OpenCV sampling with mean absolute-difference pruning, or FFmpeg decoding with visual-change scoring and context frames |

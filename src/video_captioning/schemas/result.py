@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
 TaskStatus = Literal["success", "partial", "failed"]
 
+ALL_STYLES_FAILED = "All caption styles failed"
+
 
 class CaptionResult(BaseModel):
     """One style's outcome: exactly one of ``text`` or ``error`` is set."""
@@ -23,6 +25,10 @@ class CaptionResult(BaseModel):
     def _text_xor_error(self) -> Self:
         if (self.text is None) == (self.error is None):
             raise ValueError("CaptionResult needs exactly one of 'text' or 'error'")
+        if self.text is not None and not self.text.strip():
+            raise ValueError("caption text must not be empty")
+        if self.error is not None and not self.error.strip():
+            raise ValueError("caption error must not be empty")
         return self
 
     @property
@@ -38,7 +44,12 @@ def status_for(captions: Sequence[CaptionResult]) -> TaskStatus:
 
 
 class VideoResult(BaseModel):
-    """Result for one input task. ``status`` must agree with ``captions``."""
+    """Result for one input task.
+
+    ``status`` must agree with ``captions``; ``error`` is a short non-empty summary
+    that is present exactly when the task failed (per-style details stay on the
+    captions).
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -52,11 +63,17 @@ class VideoResult(BaseModel):
         expected = status_for(self.captions)
         if self.status != expected:
             raise ValueError(f"status '{self.status}' contradicts captions (expected '{expected}')")
+        if self.status == "failed" and not (self.error and self.error.strip()):
+            raise ValueError("a failed result needs a non-empty error")
+        if self.status != "failed" and self.error is not None:
+            raise ValueError("error is only allowed on failed results")
         return self
 
     @classmethod
     def from_captions(cls, task_id: str, captions: Sequence[CaptionResult]) -> VideoResult:
-        return cls(task_id=task_id, status=status_for(captions), captions=list(captions))
+        status = status_for(captions)
+        error = ALL_STYLES_FAILED if status == "failed" else None
+        return cls(task_id=task_id, status=status, captions=list(captions), error=error)
 
     @classmethod
     def failure(cls, task_id: str, error: str, styles: Sequence[str] = ()) -> VideoResult:

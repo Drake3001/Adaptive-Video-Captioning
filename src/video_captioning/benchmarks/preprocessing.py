@@ -24,6 +24,7 @@ import structlog
 
 from video_captioning.io.api import configure_logging, load_input
 from video_captioning.schemas import VideoTask, require_valid_tasks
+from video_captioning.workflow.errors import public_error
 from video_captioning.io.download import resolve_video_path
 
 from video_captioning.preprocessing.api import preprocess
@@ -211,9 +212,9 @@ def main(
                     "task_id": task.task_id,
                     "video_url": task.video_url,
                     "status": "failed",
-                    "error": str(exc),
+                    "error": public_error(exc),
                 }
-                log.error("task_failed", task_id=result["task_id"], error=str(exc))
+                log.error("task_failed", task_id=result["task_id"], error=public_error(exc))
 
             run_results.append(result)
             if result.get("status") == "ok":

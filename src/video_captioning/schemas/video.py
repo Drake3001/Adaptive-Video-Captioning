@@ -7,8 +7,8 @@ class VideoMetadata(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     path: str
-    duration_sec: float = Field(ge=0)
-    fps: float = Field(ge=0)
+    duration_sec: float = Field(ge=0, allow_inf_nan=False)
+    fps: float = Field(ge=0, allow_inf_nan=False)
     frame_count: int = Field(ge=0)
     width: int = Field(ge=0)
     height: int = Field(ge=0)

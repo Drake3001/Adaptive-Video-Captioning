@@ -178,20 +178,23 @@ frames mode), call the VLM and caption models, and write results JSON.
 **Usage:**
 
 ```bash
-uv run run
 uv run run --config config/pipeline.example.yaml
-uv run python -m video_captioning --config config/pipeline.yaml
+uv run run --tasks input/tasks2.json --output output/results.json --skip_download
+uv run python -m video_captioning --config config/pipeline.yaml --videos_dir /data/videos
 ```
 
 **Arguments:**
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
-| `--config` | str | `config/pipeline.yaml` | Pipeline YAML; a supplied path must exist |
+| `--config` | str | `/config/pipeline.yaml` if mounted, else `config/pipeline.yaml` | Pipeline YAML (processing settings only); a supplied path must exist |
+| `--tasks` | str | `/input/tasks.json` if present, else `input/tasks.json` | Tasks JSON |
+| `--output` | str | `/output/results.json` if `/output` exists, else `output/results.json` | Results JSON |
+| `--videos_dir` | str | `videos` | Download directory, or location of local videos |
+| `--skip_download` | bool | `False` | Use existing `{videos_dir}/{task_id}{ext}` files |
 
-Inside a container, `/input/tasks.json` and `/output/results.json` take
-precedence when the corresponding mounts are present. A mounted
-`/config/pipeline.yaml` takes precedence only when `--config` is omitted.
+Default paths are relative to the project root; explicit relative paths to the
+current directory. API keys come from the environment or `credentials/.env`.
 `uv run python src/main.py` remains a compatibility launcher in the checkout.
 
 ---

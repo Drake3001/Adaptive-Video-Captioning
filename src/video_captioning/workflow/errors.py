@@ -11,10 +11,12 @@ import re
 import socket
 from urllib.error import HTTPError, URLError
 
-import openai
-
-from video_captioning.models.config import ModelConfigError
-from video_captioning.models.types import ModelRequestError, ModelResponseError
+from video_captioning.inference import (
+    ModelConfigError,
+    ModelRequestError,
+    ModelResponseError,
+    request_failure_reason,
+)
 from video_captioning.preprocessing.types import PreprocessingError
 from video_captioning.schemas import AnalysisValidationError
 
@@ -42,14 +44,18 @@ _OWN_ERRORS = (
 def _redact_url(match: re.Match[str]) -> str:
     """``scheme://host[:port]/…``; userinfo, path, query and fragment are dropped.
 
-    Everything up to the last ``@`` before the query/fragment counts as userinfo,
-    so malformed credentials (extra ``@``, ``/`` or ``:``) are dropped as well.
-    Anything that does not look like a plain host is replaced entirely.
+    The authority ends at the first ``/``, ``?`` or ``#``; inside it, everything
+    up to the last ``@`` is userinfo. An ``@`` after the authority (before any
+    query) is ambiguous: it may be a path segment or malformed credentials such
+    as ``user:pa/ss@host``. The host is then masked entirely, as is anything
+    that does not look like a plain host, so a path or credential is never
+    shown as the host.
     """
     scheme, rest = match.group(1), match.group(2)
-    authority = re.split(r"[?#]", rest, maxsplit=1)[0].rpartition("@")[2]
-    host = authority.split("/", 1)[0]
-    if not _HOST_RE.fullmatch(host):
+    before_query = re.split(r"[?#]", rest, maxsplit=1)[0]
+    authority, _, path = before_query.partition("/")
+    host = authority.rpartition("@")[2]
+    if "@" in path or not _HOST_RE.fullmatch(host):
         host = "[REDACTED]"
     return f"{scheme}://{host}/…"
 
@@ -66,16 +72,7 @@ def redact(text: str) -> str:
 
 
 def _model_request_reason(error: ModelRequestError) -> str:
-    cause = error.__cause__
-    if isinstance(cause, openai.APIStatusError):
-        return f"HTTP {cause.status_code} ({type(cause).__name__})"
-    if isinstance(cause, openai.APITimeoutError):
-        return "timeout"
-    if isinstance(cause, openai.APIConnectionError):
-        return "connection error"
-    if cause is None:
-        return redact(str(error)) or "request failed"
-    return f"request failed ({type(cause).__name__})"
+    return request_failure_reason(error) or redact(str(error)) or "request failed"
 
 
 def public_error(error: BaseException) -> str:

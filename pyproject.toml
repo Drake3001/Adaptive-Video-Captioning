@@ -32,7 +32,7 @@ include = ["video_captioning*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"video_captioning.models.prompts" = ["video_analysis/*.md", "caption_generation/*.md"]
+"video_captioning.inference.prompts" = ["video_analysis/*.md", "caption_generation/*.md"]
 
 [project.scripts]
 run = "video_captioning.cli:cli"

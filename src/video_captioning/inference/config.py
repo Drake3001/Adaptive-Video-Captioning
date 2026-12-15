@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass, field
 
-from video_captioning.models.settings import (
+from video_captioning.inference.errors import ModelConfigError
+from video_captioning.inference.settings import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_PROVIDER,
     DEFAULT_TEMPERATURE,
@@ -37,12 +38,15 @@ PROVIDER_DEFAULTS = {
 SUPPORTED_PROVIDERS = tuple(sorted(PROVIDER_DEFAULTS))
 
 
-class ModelConfigError(ValueError):
-    """Raised when model client configuration is missing or invalid."""
+def _clean(value: str | None) -> str | None:
+    """Explicit string values: surrounding whitespace stripped, blank means unset."""
+    return value.strip() or None if isinstance(value, str) else value
 
 
 @dataclass(frozen=True)
 class ModelConfig:
+    """Resolved settings of one model client; ``api_key`` is never shown in ``repr``."""
+
     provider: str
     api_key: str = field(repr=False)
     model: str
@@ -65,8 +69,9 @@ def load_model_config(
 ) -> ModelConfig:
     """Combine explicit values with environment settings; explicit values win."""
     settings = settings or ModelSettings.load()
+    provider, api_key, model, base_url = map(_clean, (provider, api_key, model, base_url))
 
-    provider_name = (provider or settings.model_provider or DEFAULT_PROVIDER).strip().lower()
+    provider_name = (provider or settings.model_provider or DEFAULT_PROVIDER).lower()
     provider_defaults = PROVIDER_DEFAULTS.get(provider_name)
     if provider_defaults is None:
         raise ModelConfigError(

@@ -12,7 +12,7 @@ import unittest
 from contextlib import chdir
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import openai
@@ -20,8 +20,8 @@ import openai
 from video_captioning import cli as main
 from video_captioning import config as workflow_config
 from video_captioning.config import ConfigError, load_pipeline_config
-from video_captioning.models.prompts import load_prompt
-from video_captioning.models.types import ModelRequestError
+from video_captioning.inference import load_prompt
+from video_captioning.inference import ModelRequestError
 from video_captioning.preprocessing import PreprocessingConfig, UploadMode
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
 
@@ -42,16 +42,28 @@ def _captions(result: dict[str, Any]) -> dict[str, str | None]:
 
 
 class FakeModelClient:
-    """Stands in for AsyncModelClient; records calls, never touches the network."""
+    """Stands in for AsyncChatClient (``chat`` + ``aclose``); never touches the network."""
 
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
-        self.generate_from_frame_grids = AsyncMock(return_value=CHRONOLOGICAL_JSON)
-        self.generate_from_individual_frames = AsyncMock(
-            return_value=f"```json\n{CHRONOLOGICAL_JSON}\n```"
-        )
-        self.generate_text = AsyncMock(side_effect=self._caption)
+        self.vlm_response = CHRONOLOGICAL_JSON
+        self.grid_calls: list[list[dict[str, Any]]] = []
+        self.frame_calls: list[list[dict[str, Any]]] = []
         self.caption_prompts: list[str] = []
+        self.closed = False
+
+    async def chat(self, messages: list[dict[str, Any]], **_kwargs: Any) -> str:
+        system, user = messages[0]["content"], messages[1]["content"]
+        if isinstance(user, str):
+            return await self._caption(system, user)
+        if "video frame at" in user[0]["text"]:
+            self.frame_calls.append(messages)
+            return f"```json\n{self.vlm_response}\n```"
+        self.grid_calls.append(messages)
+        return self.vlm_response
+
+    async def aclose(self) -> None:
+        self.closed = True
 
     async def _caption(self, system: str, user: str, **_kwargs: Any) -> str:
         self.caption_prompts.append(user)
@@ -93,7 +105,7 @@ class MainEntrypointTests(unittest.TestCase):
             ("video_captioning.cli.CONTAINER_OUTPUT_PATH", missing / "output" / "results.json"),
             ("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", missing / "config" / "pipeline.yaml"),
             ("video_captioning.cli.configure_logging", MagicMock()),
-            ("video_captioning.workflow.application.create_async_model_client", self._make_client),
+            ("video_captioning.workflow.application.create_async_chat_client", self._make_client),
             ("video_captioning.workflow.execution.StageWorkers.download", self._fake_download),
             ("video_captioning.workflow.execution.StageWorkers.preprocess", self._fake_preprocess),
             ("video_captioning.workflow.execution.ProcessPoolExecutor", MagicMock()),
@@ -211,11 +223,14 @@ inference:
         self.assertIn('"global_scene_setting": "A kitchen"', caption_client.caption_prompts[0])
 
         vlm = self._vlm_client()
-        self.assertEqual(vlm.generate_from_frame_grids.await_count, 2)
-        vlm.generate_from_individual_frames.assert_not_awaited()
-        system, user = vlm.generate_from_frame_grids.await_args.args[1:3]
+        self.assertEqual((len(vlm.grid_calls), vlm.frame_calls), (2, []))
+        system, user = vlm.grid_calls[-1][0]["content"], vlm.grid_calls[-1][1]["content"][0]["text"]
         grid_prompt = load_prompt("detailed_chronological")
-        self.assertEqual((system, user), (grid_prompt.system, grid_prompt.user))
+        self.assertEqual(system, grid_prompt.system)
+        self.assertTrue(user.endswith(grid_prompt.user))
+        self.assertIn("1x2 grid", user)
+        # Every client the application created is closed when the run ends.
+        self.assertTrue(self.clients and all(c.closed for c in self.clients))
         self.assertTrue(all(c.encoding.upload_mode == "grid" for c in self.preprocess_configs))
         self.assertEqual(self.downloads, [("v1", False), ("v2", False)])
 
@@ -226,12 +241,12 @@ inference:
         self.assertEqual([r["task_id"] for r in results], ["v1", "v2"])
         self.assertEqual([r["status"] for r in results], ["success", "success"])
         vlm = self._vlm_client()
-        self.assertEqual(vlm.generate_from_individual_frames.await_count, 2)
-        vlm.generate_from_frame_grids.assert_not_awaited()
+        self.assertEqual((len(vlm.frame_calls), vlm.grid_calls), (2, []))
         frames_prompt = load_prompt("detailed_chronological_frames")
-        call = vlm.generate_from_individual_frames.await_args
-        self.assertEqual(call.args[1:3], (frames_prompt.system, frames_prompt.user))
-        self.assertEqual(call.kwargs["frame_timestamps"], [0.0, 1.0])
+        system, user = vlm.frame_calls[-1][0]["content"], vlm.frame_calls[-1][1]["content"][0]["text"]
+        self.assertEqual(system, frames_prompt.system)
+        self.assertTrue(user.endswith(frames_prompt.user))
+        self.assertIn("Image 2: video frame at 1.0 seconds.", user)
         self.assertTrue(all(c.encoding.upload_mode == "frames" for c in self.preprocess_configs))
 
     def test_failed_task_is_isolated_and_output_is_still_written(self) -> None:
@@ -330,7 +345,7 @@ inference:
         results = self._read_results(self.tmp / "out" / "results.json")
         self.assertEqual([r["status"] for r in results], ["failed", "failed"])
         self.assertIn("ChronologicalAnalysis", results[0]["error"])
-        self.assertTrue(all(c.generate_text.await_count == 0 for c in self.clients))
+        self.assertTrue(all(c.caption_prompts == [] for c in self.clients))
 
     def test_invalid_records_fail_in_place_without_downloads(self) -> None:
         config_path = self._write_config(
@@ -387,7 +402,7 @@ inference:
             },
         ])
         self.assertFalse((self.tmp / "out" / "results.json").exists())
-        self.assertEqual(self._vlm_client().generate_from_individual_frames.await_count, 1)
+        self.assertEqual(len(self._vlm_client().frame_calls), 1)
 
     def test_explicit_missing_config_does_not_fall_back(self) -> None:
         with self.assertRaises(ConfigError):
@@ -408,7 +423,7 @@ inference:
                 tasks=str(self.tasks_path),
                 output=str(self.tmp / "out" / "results.json"),
             )
-        self.assertEqual(self._vlm_client().generate_from_frame_grids.await_count, 2)
+        self.assertEqual(len(self._vlm_client().grid_calls), 2)
 
 
 def _init_with_vlm_response(response: str):
@@ -416,7 +431,7 @@ def _init_with_vlm_response(response: str):
 
     def init(self: FakeModelClient, **kwargs: Any) -> None:
         original_init(self, **kwargs)
-        self.generate_from_frame_grids = AsyncMock(return_value=response)
+        self.vlm_response = response
 
     return init
 

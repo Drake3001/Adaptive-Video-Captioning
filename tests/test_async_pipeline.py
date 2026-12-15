@@ -3,26 +3,69 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from video_captioning.models.prompts import Prompt
+from video_captioning.inference import Prompt
 from video_captioning.benchmarks.model import run_model_benchmark_tasks
 from video_captioning.preprocessing import PreprocessingConfig, UploadMode
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
-from video_captioning.workflow.async_pipeline import CaptionParams, run_workflow_tasks
+from video_captioning.inference.messages import build_frame_grids_messages
+from video_captioning.workflow.async_pipeline import run_workflow_tasks
 from video_captioning.workflow.execution import ConcurrencyConfig
-from video_captioning.schemas import CaptionResult, VideoTask
+from video_captioning.schemas import CaptionResult, GenericAnalysis, VideoTask
 
 TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
 
+class FakeAnalyzer:
+    """Satisfies the workflow's ``Analyzer`` protocol; records calls and concurrency."""
+
+    def __init__(self, tracker: "SlotTracker | None" = None) -> None:
+        self.videos: list[PreprocessedVideo] = []
+        self.tracker = tracker
+
+    async def analyze(self, video: PreprocessedVideo) -> GenericAnalysis:
+        self.videos.append(video)
+        if self.tracker:
+            await self.tracker.hold()
+        return GenericAnalysis.model_validate({"ok": True})
+
+
+class FakeCaptioner:
+    """Satisfies the workflow's ``CaptionWriter`` protocol."""
+
+    def __init__(self, replies: dict[str, list[str]], tracker: "SlotTracker | None" = None) -> None:
+        self.replies = {style: list(texts) for style, texts in replies.items()}
+        self.calls: list[tuple[str, object]] = []
+        self.tracker = tracker
+
+    def supports(self, style: str) -> bool:
+        return style in self.replies
+
+    async def caption(self, analysis, style: str) -> str:
+        self.calls.append((style, analysis))
+        if self.tracker:
+            await self.tracker.hold()
+        return self.replies[style].pop(0)
+
+
+class SlotTracker:
+    def __init__(self) -> None:
+        self.active = 0
+        self.peak = 0
+
+    async def hold(self) -> None:
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        await asyncio.sleep(0.01)
+        self.active -= 1
+
+
 class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
-    @patch("video_captioning.workflow.async_pipeline.async_generate_caption")
     @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
     @patch("video_captioning.workflow.execution.StageWorkers.download")
     async def test_run_workflow_tasks_preserves_task_order(
         self,
         download_video: AsyncMock,
         preprocess_video: AsyncMock,
-        async_generate_caption: AsyncMock,
     ) -> None:
         download_video.side_effect = [
             "videos/v1.mp4",
@@ -32,12 +75,8 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             _preprocessed_payload("v1"),
             _preprocessed_payload("v2"),
         ]
-        async_generate_caption.side_effect = ["caption-a", "caption-b"]
-
-        vlm_client = AsyncMock()
-        vlm_client.generate_from_frame_grids = AsyncMock(return_value='{"ok": true}')
-        caption_client = AsyncMock()
-        caption_clients = {"formal": caption_client}
+        analyzer = FakeAnalyzer()
+        captioner = FakeCaptioner({"formal": ["caption-a", "caption-b"]})
 
         tasks = [
             VideoTask(task_id="v1", video_url="https://example.test/v1.mp4", styles=["formal"]),
@@ -47,10 +86,8 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
             results = await run_workflow_tasks(
                 tasks,
-                vlm_client=vlm_client,
-                caption_clients=caption_clients,
-                caption_params_for_style=lambda _style: CaptionParams(),
-                analysis_prompt=TEST_PROMPT,
+                analyzer=analyzer,
+                captioner=captioner,
                 videos_dir=Path("videos"),
                 styles_resolver=lambda task: task.styles,
                 config=ConcurrencyConfig(max_preprocess_workers=1),
@@ -60,10 +97,9 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([result.status for result in results], ["success", "success"])
         self.assertEqual(results[0].captions, [CaptionResult(style="formal", text="caption-a")])
         self.assertEqual(results[1].captions, [CaptionResult(style="formal", text="caption-b")])
-        vlm_client.generate_from_frame_grids.assert_awaited()
-        self.assertEqual(async_generate_caption.await_count, 2)
-        for call in async_generate_caption.await_args_list:
-            self.assertIs(call.args[0], caption_client)
+        self.assertEqual([video.metadata.path for video in analyzer.videos], ["videos/v1.mp4", "videos/v2.mp4"])
+        self.assertEqual([style for style, _ in captioner.calls], ["formal", "formal"])
+        self.assertTrue(all(analysis.model_dump() == {"ok": True} for _, analysis in captioner.calls))
 
     @patch("video_captioning.benchmarks.model.run_model_benchmark_task")
     async def test_run_bench_tasks_runs_all_tasks(
@@ -104,7 +140,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         payload = _preprocessed_payload("v1")
         preprocess_video.return_value = payload
         client = MagicMock()
-        client.generate_from_frame_grids = AsyncMock(return_value='{"summary":"ok"}')
+        client.chat = AsyncMock(return_value='{"summary":"ok"}')
         task = VideoTask(task_id="v1", video_url="https://example.test/v1.mp4")
         preprocessing = PreprocessingConfig.model_validate({"sampling": {"method": "uniform"}})
         with patch("video_captioning.workflow.execution.ProcessPoolExecutor"):
@@ -118,8 +154,10 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 preprocessing=preprocessing,
             )
         preprocess_video.assert_awaited_once_with("v1", Path("videos/v1.mp4"), preprocessing)
-        client.generate_from_frame_grids.assert_awaited_once_with(
-            ["grid1"], TEST_PROMPT.system, TEST_PROMPT.user, grids_meta=payload.grids_meta
+        client.chat.assert_awaited_once_with(
+            build_frame_grids_messages(
+                ["grid1"], TEST_PROMPT.system, TEST_PROMPT.user, grids_meta=payload.grids_meta
+            )
         )
         self.assertEqual(report["metadata"]["resolution"], "1920x1080")
         self.assertEqual(report["counts"], {
@@ -129,13 +167,8 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(report["outputs"][0]["valid_json"])
         self.assertEqual(report["outputs"][0]["response"], '{"summary":"ok"}')
 
-    @patch("video_captioning.workflow.async_pipeline.async_generate_caption", new_callable=AsyncMock)
-    async def test_tasks_overlap_across_stages(
-        self,
-        async_generate_caption: AsyncMock,
-    ) -> None:
+    async def test_tasks_overlap_across_stages(self) -> None:
         events: list[str] = []
-        async_generate_caption.return_value = "caption"
 
         async def fake_download(task, *_args, **_kwargs):
             task_id = task.task_id
@@ -153,10 +186,8 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             events.append(f"preprocess_end:{task_id}")
             return _preprocessed_payload(task_id)
 
-        vlm_client = AsyncMock()
-        vlm_client.generate_from_frame_grids = AsyncMock(return_value='{"ok": true}')
-        caption_client = AsyncMock()
-        caption_clients = {"formal": caption_client}
+        analyzer = FakeAnalyzer()
+        captioner = FakeCaptioner({"formal": ["caption", "caption"]})
 
         tasks = [
             VideoTask(task_id="v1", video_url="https://example.test/v1.mp4", styles=["formal"]),
@@ -170,10 +201,8 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         ):
             await run_workflow_tasks(
                 tasks,
-                vlm_client=vlm_client,
-                caption_clients=caption_clients,
-                caption_params_for_style=lambda _style: CaptionParams(),
-                analysis_prompt=TEST_PROMPT,
+                analyzer=analyzer,
+                captioner=captioner,
                 videos_dir=Path("videos"),
                 styles_resolver=lambda task: task.styles,
                 config=ConcurrencyConfig(max_preprocess_workers=2, max_inference_workers=2),
@@ -188,45 +217,44 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
             download_v1_end,
             "v2 should begin preprocessing before v1 finishes downloading",
         )
-        vlm_client.generate_from_frame_grids.assert_awaited()
-        caption_client.generate_from_frame_grids.assert_not_awaited()
+        self.assertEqual(len(analyzer.videos), 2)
+        self.assertEqual(len(captioner.calls), 2)
 
-    @patch("video_captioning.workflow.async_pipeline.async_generate_caption")
     @patch("video_captioning.workflow.execution.StageWorkers.preprocess")
     @patch("video_captioning.workflow.execution.StageWorkers.download")
-    async def test_run_workflow_tasks_uses_individual_frames_when_configured(
+    async def test_model_calls_respect_the_inference_limit_and_unknown_styles_fail_alone(
         self,
         download_video: AsyncMock,
         preprocess_video: AsyncMock,
-        async_generate_caption: AsyncMock,
     ) -> None:
-        download_video.return_value = "videos/v1.mp4"
-        preprocess_video.return_value = _preprocessed_payload("v1", "frames")
-        async_generate_caption.return_value = "caption-a"
-
-        vlm_client = AsyncMock()
-        vlm_client.generate_from_individual_frames = AsyncMock(return_value='{"ok": true}')
-        caption_clients = {"formal": AsyncMock()}
-
+        download_video.side_effect = lambda task, *_: Path(f"videos/{task.task_id}.mp4")
+        preprocess_video.side_effect = lambda task_id, *_: _preprocessed_payload(task_id, "frames")
+        tracker = SlotTracker()
+        analyzer = FakeAnalyzer(tracker)
+        captioner = FakeCaptioner({"formal": ["a", "b", "c"], "sarcastic": ["d", "e", "f"]}, tracker)
         tasks = [
-            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4", styles=["formal"]),
+            VideoTask(task_id=f"v{i}", video_url=f"https://example.test/v{i}.mp4",
+                      styles=["formal", "sarcastic", "unknown"])
+            for i in range(3)
         ]
 
         with patch("video_captioning.workflow.execution.ProcessPoolExecutor", return_value=MagicMock()):
             results = await run_workflow_tasks(
                 tasks,
-                vlm_client=vlm_client,
-                caption_clients=caption_clients,
-                caption_params_for_style=lambda _style: CaptionParams(),
-                analysis_prompt=TEST_PROMPT,
+                analyzer=analyzer,
+                captioner=captioner,
                 videos_dir=Path("videos"),
                 styles_resolver=lambda task: task.styles,
-                config=ConcurrencyConfig(max_preprocess_workers=1),
+                config=ConcurrencyConfig(max_preprocess_workers=1, max_inference_workers=2),
             )
 
-        self.assertEqual(results[0].captions, [CaptionResult(style="formal", text="caption-a")])
-        vlm_client.generate_from_individual_frames.assert_awaited_once()
-        vlm_client.generate_from_frame_grids.assert_not_awaited()
+        self.assertEqual(tracker.peak, 2)
+        self.assertEqual({result.status for result in results}, {"partial"})
+        self.assertEqual(
+            results[0].captions[2],
+            CaptionResult(style="unknown", error="No caption client configured for style 'unknown'"),
+        )
+        self.assertEqual(analyzer.videos[0].upload_mode, "frames")
 
 
 def _preprocessed_payload(task_id: str, mode: UploadMode = "grid") -> PreprocessedVideo:

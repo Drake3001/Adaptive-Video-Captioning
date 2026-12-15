@@ -10,7 +10,7 @@ from test_model_client_bench import TEST_PROMPT, _model_client, _preprocess_resu
 
 from video_captioning.benchmarks import model as model_bench
 from video_captioning.benchmarks import preprocessing as preprocessing_bench
-from video_captioning.models.types import ModelRequestError
+from video_captioning.inference import ModelRequestError
 from video_captioning.preprocessing import PreprocessingError
 from video_captioning.schemas import VideoTask
 
@@ -76,7 +76,7 @@ class BenchmarkReportTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model.load_prompts")
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model.process_task")
-    @patch("video_captioning.benchmarks.model.create_model_client")
+    @patch("video_captioning.benchmarks.model.create_chat_client")
     @patch("video_captioning.benchmarks.model.load_input")
     def test_model_bench_sequential_failure(
         self,
@@ -100,7 +100,7 @@ class BenchmarkReportTests(unittest.TestCase):
 
     def test_model_bench_parallel_success_and_failure(self) -> None:
         client = _model_client([])
-        client.generate_from_frame_grids = AsyncMock(return_value="{}")
+        client.chat = AsyncMock(return_value="{}")
         workers = Mock()
         workers.download = AsyncMock(return_value=Path("videos/v1.mp4"))
         workers.preprocess = AsyncMock(return_value=_preprocess_result(["grid"]))

@@ -6,7 +6,7 @@ Configuration is split by responsibility:
 |------|-------|--------------|
 | How videos are processed | Pipeline YAML | `video_captioning.config.PipelineConfig` |
 | Which tasks, where results and videos go | CLI arguments (`--tasks`, `--output`, `--videos_dir`, `--skip_download`) | `video_captioning.cli` |
-| API keys and client fallbacks | Environment / `credentials/.env` | `video_captioning.models.settings.ModelSettings` |
+| API keys and client fallbacks | Environment / `credentials/.env` | `video_captioning.inference.ModelSettings` |
 
 Loading and validating a YAML file needs no API keys and no task or video
 files. Keys are only read when model clients are created for a run.
@@ -120,8 +120,9 @@ inference:
 ## Environment and secrets
 
 Set secrets in the process environment or `credentials/.env`, never in YAML.
-Process environment variables take precedence over the dotenv file; empty
-values count as unset. Keys are held as `SecretStr` and are not shown in
+Process environment variables take precedence over the dotenv file; empty or
+whitespace-only values count as unset, and surrounding whitespace is stripped.
+Numbers must be finite. Keys are held as `SecretStr` and are not shown in
 `repr` output; client configs hide the key from their `repr` too.
 
 | Variable | Use |

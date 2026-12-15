@@ -1,10 +1,12 @@
+"""Extract JSON from model responses and format JSON for prompts."""
+
 from __future__ import annotations
 
 import json
 import re
 from typing import Any
 
-from video_captioning.models.types import ModelResponseError
+from video_captioning.inference.errors import ModelResponseError
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 

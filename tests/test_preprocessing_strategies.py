@@ -170,6 +170,7 @@ class PreprocessingStrategyTests(unittest.TestCase):
             return processor.process(self.video).frame_timestamps
 
         self.assertEqual(run(7), run(7))
+        self.assertEqual(run(0), run(0))  # 0 is a valid seed
         self.assertEqual(len(run(7)), 10)
 
     def test_both_methods_report_missing_local_file(self) -> None:

@@ -11,7 +11,7 @@ import openai
 from structlog.testing import capture_logs
 
 from video_captioning.io.download import download_video
-from video_captioning.models.types import ModelRequestError, ModelResponseError
+from video_captioning.inference import ModelRequestError, ModelResponseError
 from video_captioning.preprocessing.types import PreprocessingError
 from video_captioning.workflow.errors import public_error, redact
 
@@ -73,7 +73,8 @@ class RedactUrlTests(unittest.TestCase):
             "https://user:EXAMPLE@host.test/video?sig=example": "https://host.test/…",
             "see HTTPS://u:p@host.test:8443/a b": "see HTTPS://host.test:8443/… b",
             "https://a@b:EXAMPLE@host.test/x": "https://host.test/…",
-            "https://user:pa/ss@host.test/x": "https://host.test/…",
+            "https://user:pa/ss@host.test/x": "https://[REDACTED]/…",
+            "https://user/ss@host.test/x": "https://[REDACTED]/…",
             "https://user:EXAMPLE@host.test": "https://host.test/…",
             "https://user:EXAMPLE@host.test?x=1": "https://host.test/…",
             "s3://AKIAEXAMPLE:EXAMPLE@bucket/key": "s3://bucket/…",
@@ -88,6 +89,21 @@ class RedactUrlTests(unittest.TestCase):
                 redacted = redact(raw)
                 self.assertEqual(redacted, expected)
                 self.assertNotIn("EXAMPLE", redacted)
+
+    def test_an_at_sign_in_the_path_never_turns_the_path_into_the_host(self) -> None:
+        cases = {
+            "https://host.test/files/name@secret.mp4": "https://[REDACTED]/…",
+            "https://host.test/a/b@evil.test/c?x=1": "https://[REDACTED]/…",
+            "https://user:EXAMPLE@host.test/p/x@y.mp4": "https://[REDACTED]/…",
+            "https://host.test/a?mail=a@b.test": "https://host.test/…",
+            "https://host.test/a#frag@x": "https://host.test/…",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                redacted = redact(raw)
+                self.assertEqual(redacted, expected)
+                for leaked in ("secret.mp4", "evil.test", "EXAMPLE", "y.mp4"):
+                    self.assertNotIn(leaked, redacted)
 
     def test_leftover_credentials_are_masked_without_a_scheme(self) -> None:
         for raw in ("https://us er:EXAMPLE@host.test/a", "proxy user:EXAMPLE@host.test"):

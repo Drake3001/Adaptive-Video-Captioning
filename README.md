@@ -111,9 +111,11 @@ configure_logging()
 output_path = save_output(tasks, output_dir="output")
 ```
 
-## Model Client
+## Inference API
 
-Call OpenAI-compatible chat completion APIs through OpenRouter or Fireworks using the official `openai` Python SDK:
+`video_captioning.inference` calls OpenAI-compatible chat completion APIs
+(OpenRouter or Fireworks) through the official `openai` SDK. Keys come from
+the environment or `credentials/.env`:
 
 ```env
 MODEL_PROVIDER=openrouter
@@ -127,38 +129,29 @@ MODEL_TEMPERATURE=0.7
 MODEL_MAX_TOKENS=512
 ```
 
-```python
-from video_captioning.models import generate_text
-
-text = generate_text(
-    "You write concise captions for videos.",
-    "Write one formal caption for a product demo clip.",
-)
-```
-
-For VLM models, pass base64 images as raw base64 strings or full data URLs:
+Analyse a preprocessed video and caption it (clients are closed by `async with`):
 
 ```python
-from video_captioning.models import generate_from_images_base64
+import asyncio
 
-text = generate_from_images_base64(
-    ["BASE64_FRAME_1", "data:image/jpeg;base64,BASE64_FRAME_2"],
-    "You analyze video frames.",
-    "Describe what happens across these frames.",
-)
+from video_captioning.inference import Captioner, StyleModel, VideoAnalyzer, create_async_chat_client
+from video_captioning.preprocessing import PreprocessingConfig, VideoProcessor
+
+
+async def caption(path: str) -> str:
+    video = VideoProcessor(PreprocessingConfig()).process(path)  # no API keys needed
+    async with create_async_chat_client(provider="openrouter") as client:
+        analysis = await VideoAnalyzer(client, "detailed_chronological").analyze(video)
+        return await Captioner({"formal": StyleModel(client)}).caption(analysis, "formal")
+
+
+print(asyncio.run(caption("videos/demo.mp4")))
 ```
 
-For one image containing a grid of video frames:
-
-```python
-from video_captioning.models import generate_from_frame_grid_base64
-
-text = generate_from_frame_grid_base64(
-    "BASE64_FRAME_GRID",
-    "You analyze video frame grids.",
-    "Describe the video sequence.",
-)
-```
+`VideoAnalyzer` and `Captioner` accept any object with an async
+`chat(messages, *, temperature, max_tokens, timeout_seconds)` method (the
+`ChatModel` protocol), so tests can pass fakes. `ChatClient` /
+`create_chat_client` are blocking equivalents for scripts.
 
 ## Google Drive Upload (OAuth)
 

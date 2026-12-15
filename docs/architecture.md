@@ -34,17 +34,22 @@ All implementation code is in `src/video_captioning/`.
 | `cli.py`, `__main__.py` | Entry points, local/container path precedence, reading tasks and writing results |
 | `schemas/` | Pydantic contracts at the boundaries: `VideoTask`, `VideoMetadata`, per-prompt analysis models, `VideoResult`/`CaptionResult`; depends only on pydantic |
 | `config/` | Typed YAML (`PipelineConfig`: `preprocessing` (the preprocessing package's `PreprocessingConfig`), `inference.analysis/captions` with per-style overrides, `execution`), validation and config-file resolution; no paths, no secrets |
-| `models/settings.py` | `ModelSettings` (pydantic-settings): provider keys as `SecretStr` and client fallbacks from the environment / `credentials/.env` |
 | `workflow/errors.py` | Converts exceptions into short, redacted `Category: detail` messages for results, reports and logs |
 | `io/` | JSON input and output, video download and local lookup, report viewer and optional Drive upload |
 | `preprocessing/` | Public API: `PreprocessingConfig` (`reading`, `sampling`, `pruning`, `encoding`), `VideoProcessor(config).process(path)` and the picklable `process_video`; needs no API keys |
 | `preprocessing/readers/` | `OpenCVReader` (seek or sequential decoding) and `FFmpegReader` (streaming pipe, ffprobe metadata); both scale frames to `reading.max_dim` |
 | `preprocessing/sampling/` | `UniformSampler` (fixed rate) and `AdaptiveSampler` (visual-change detector, padding, context frames, optional seed) |
 | `preprocessing/pruning.py`, `preprocessing/encoding.py` | Mean absolute-difference pruning (uniform only); shared JPEG grid/frame encoding |
-| `models/` | OpenRouter/Fireworks clients, request construction, analysis JSON parsing and caption generation |
-| `models/prompts/` | Packaged Markdown prompts and resource loading independent of working directory |
-| `workflow/` | Pipeline setup, task orchestration, execution limits and per-task fallback; model clients are created only for the known styles the tasks request |
+| `inference/` | Public API for model access. `VideoAnalyzer` (grid or frames messages, frames prompt variant, JSON parsing, validation to `VideoAnalysis`) and `Captioner` (style templates, per-style model and temperature); both depend only on the `ChatModel` protocol |
+| `inference/client.py`, `config.py`, `settings.py` | The only `openai` SDK client code (`AsyncChatClient`/`ChatClient`, closable); provider resolution; `ModelSettings` (pydantic-settings, keys as `SecretStr`) from the environment / `credentials/.env` |
+| `inference/messages.py`, `parsing.py`, `prompts/` | OpenAI-style message building; JSON extraction from replies; packaged Markdown prompts (4 analysis prompts, 4 caption styles) loaded independently of the working directory |
+| `workflow/` | Task orchestration, execution limits and per-task fallback against two small protocols (`Analyzer`, `CaptionWriter` in `workflow/contracts.py`); `application.py` creates clients only for the known styles the tasks request, and closes them |
 | `benchmarks/` | Separate preprocessing and preprocessing-plus-VLM commands; independent of the caption workflow's YAML |
+
+Dependencies point one way: `cli` → `workflow` → `config`, `io`;
+`workflow` and `config` → `inference`, `preprocessing` → `schemas`.
+`inference` and `preprocessing` do not import each other, `config`,
+`workflow` or `io`; only `inference/client.py` creates SDK clients.
 
 ## Data flow
 
@@ -59,14 +64,14 @@ All implementation code is in `src/video_captioning/`.
    varies between runs unless `sampling.seed` is set. Both methods
    return chronological timestamps, video metadata, and either base64 JPEG
    grids with grid metadata or one base64 JPEG per selected frame.
-3. The workflow sends grids with layout metadata or individual frames with
+3. `VideoAnalyzer` sends grids with layout metadata or individual frames with
    timestamps. It parses the VLM response as JSON (including supported
    fenced responses) and validates it against the schema of the analysis
    prompt (`detailed_chronological[_frames]`, `concise_factual`,
    `structured_breakdown`; any JSON object for unregistered prompts). In
    `frames` mode the default analysis prompt is switched to
    `detailed_chronological_frames`.
-4. Caption requests use the same validated analysis and a separate prompt for
+4. `Captioner` requests use the same validated analysis and a separate prompt for
    each selected style. The task result is a `VideoResult` with `task_id`,
    `status` (`success`/`partial`/`failed`) and one `CaptionResult` per style
    carrying either `text` or `error`. The CLI writes all results to the

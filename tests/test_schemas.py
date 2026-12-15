@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from video_captioning.io.input import read_input
-from video_captioning.models.prompts import list_prompt_names
+from video_captioning.inference import list_prompt_names
 from video_captioning.schemas import (
     ANALYSIS_SCHEMAS,
     AnalysisValidationError,

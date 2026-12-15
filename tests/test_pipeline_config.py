@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from video_captioning.config import ConfigError, PipelineConfig
-from video_captioning.models.config import ModelConfigError, load_model_config
-from video_captioning.models.settings import ModelSettings
+from video_captioning.inference import ModelConfigError, load_model_config
+from video_captioning.inference import ModelSettings
 from video_captioning.preprocessing import (
     EncodingConfig,
     PreprocessingConfig,
@@ -135,6 +135,7 @@ class PipelineConfigTests(unittest.TestCase):
             "preprocessing:\n  sampling:\n    fps: .inf\n": "preprocessing.sampling.fps",
             "preprocessing:\n  pruning:\n    threshold: .nan\n": "preprocessing.pruning.threshold",
             "preprocessing:\n  reading:\n    max_dim: 8\n": "preprocessing.reading.max_dim",
+            "preprocessing:\n  sampling:\n    seed: -1\n": "preprocessing.sampling.seed",
             "inference:\n  captions:\n    timeout_seconds: .inf\n": "inference.captions.timeout_seconds",
             "preprocessing:\n  sampling:\n    fps: 0\n": "preprocessing.sampling.fps",
             "preprocessing:\n  sampling:\n    max_frames: 0\n": "preprocessing.sampling.max_frames",

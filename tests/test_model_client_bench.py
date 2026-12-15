@@ -1,12 +1,12 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from video_captioning.benchmarks.model import _write_report, main, process_task
-from video_captioning.models.config import ModelConfig
-from video_captioning.models.prompts import Prompt
-from video_captioning.models.types import ModelRequestError
+from video_captioning.inference import ModelConfig
+from video_captioning.inference import Prompt
+from video_captioning.inference import ModelRequestError
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
 from video_captioning.schemas import VideoTask
 
@@ -54,7 +54,7 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertNotIn("response", result["outputs"][0])
         self.assertIn("valid_json", result["outputs"][0])
         self.assertIn("model_request", result["timings_s"])
-        model_client.generate_from_frame_grids.assert_called_once()
+        model_client.chat.assert_called_once()
 
     @patch("video_captioning.benchmarks.model.VideoProcessor.process")
     @patch("video_captioning.benchmarks.model.resolve_video_path")
@@ -145,7 +145,7 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(len(result["outputs"]), 1)
         self.assertEqual(result["outputs"][0]["grids_sent"], 0)
-        model_client.generate_from_frame_grids.assert_not_called()
+        model_client.chat.assert_not_called()
 
     def test_write_report_uses_vlm_output_subdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -158,7 +158,7 @@ class ModelClientBenchTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model.load_prompts")
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model.process_task")
-    @patch("video_captioning.benchmarks.model.create_model_client")
+    @patch("video_captioning.benchmarks.model.create_chat_client")
     @patch("video_captioning.benchmarks.model.load_input")
     def test_main_records_failed_tasks(
         self,
@@ -187,7 +187,7 @@ class ModelClientBenchTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model.load_prompts")
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model.process_task")
-    @patch("video_captioning.benchmarks.model.create_model_client")
+    @patch("video_captioning.benchmarks.model.create_chat_client")
     @patch("video_captioning.benchmarks.model.load_input")
     def test_main_writes_all_tasks_when_one_fails(
         self,
@@ -226,7 +226,7 @@ class ModelClientBenchTests(unittest.TestCase):
     @patch("video_captioning.benchmarks.model.load_prompts")
     @patch("video_captioning.benchmarks.model._write_report")
     @patch("video_captioning.benchmarks.model._run_parallel_benchmark")
-    @patch("video_captioning.benchmarks.model.create_model_client")
+    @patch("video_captioning.benchmarks.model.load_model_config")
     @patch("video_captioning.benchmarks.model.load_input")
     def test_main_uses_parallel_path_by_default(
         self,
@@ -240,7 +240,7 @@ class ModelClientBenchTests(unittest.TestCase):
             VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
         ]
         load_prompts.return_value = [TEST_PROMPT]
-        create_model_client.return_value = _model_client([])
+        create_model_client.return_value = _model_client([]).config
         run_parallel_bench.return_value = [
             {
                 "task_id": "v1",
@@ -261,7 +261,9 @@ class ModelClientBenchTests(unittest.TestCase):
 
 
 def _model_client(responses: list[str]) -> Mock:
-    client = Mock()
+    """Stands in for ChatClient; usable as a context manager like the real one."""
+    client = MagicMock()
+    client.__enter__.return_value = client
     client.config = ModelConfig(
         provider="openrouter",
         api_key="secret",
@@ -271,7 +273,7 @@ def _model_client(responses: list[str]) -> Mock:
         temperature=0.7,
         max_tokens=512,
     )
-    client.generate_from_frame_grids.side_effect = responses
+    client.chat.side_effect = responses
     return client
 
 

@@ -1,17 +1,23 @@
+"""Packaged Markdown prompts: analysis prompts (``# System``/``# User``) and
+caption templates (one file per style with a JSON placeholder)."""
+
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 
-from video_captioning.models.prompts.resources import markdown_names, prompt_directory
+from video_captioning.inference.prompts.resources import markdown_names, prompt_directory
 
 PROMPTS_DIR = prompt_directory("video_analysis")
+CAPTION_PROMPTS_DIR = prompt_directory("caption_generation")
 
 _SECTION_RE = re.compile(r"^#\s*(System|User)\s*$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
 class Prompt:
+    """An analysis prompt: system and user message text."""
+
     name: str
     system: str
     user: str
@@ -52,3 +58,17 @@ def load_prompt(name: str) -> Prompt:
 
 def load_prompts(names: list[str] | None = None) -> list[Prompt]:
     return [load_prompt(n) for n in (names or list_prompt_names())]
+
+
+def list_caption_styles() -> list[str]:
+    """Names of the packaged caption styles."""
+    return markdown_names(CAPTION_PROMPTS_DIR)
+
+
+def load_caption_template(style: str) -> str:
+    """Raw caption template of ``style``."""
+    styles = list_caption_styles()
+    if style not in styles:
+        available = ", ".join(styles) or "(none)"
+        raise FileNotFoundError(f"Unknown caption style '{style}'. Available: {available}")
+    return CAPTION_PROMPTS_DIR.joinpath(f"{style}.md").read_text(encoding="utf-8")

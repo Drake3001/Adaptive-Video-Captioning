@@ -3,7 +3,7 @@
 The YAML describes only *how* videos are processed (preprocessing, inference,
 execution limits). Where tasks come from and where results go are run-time
 arguments of the CLI, and secrets come from the environment (see
-:class:`video_captioning.models.settings.ModelSettings`). Loading and validating
+:class:`video_captioning.inference.ModelSettings`). Loading and validating
 a config therefore needs neither files besides the YAML nor API keys.
 """
 
@@ -23,9 +23,13 @@ from pydantic import (
     model_validator,
 )
 
-from video_captioning.models.caption_generation import list_caption_styles
-from video_captioning.models.config import DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT_SECONDS, SUPPORTED_PROVIDERS
-from video_captioning.models.prompts import list_prompt_names
+from video_captioning.inference import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_TIMEOUT_SECONDS,
+    SUPPORTED_PROVIDERS,
+    list_caption_styles,
+    list_prompt_names,
+)
 from video_captioning.preprocessing.config import PreprocessingConfig
 from video_captioning.workflow.execution import ConcurrencyConfig
 

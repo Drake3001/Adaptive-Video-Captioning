@@ -1,0 +1,258 @@
+"""SDK clients (OpenAI SDK mocked), configuration resolution and message building."""
+
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from video_captioning.inference import (
+    AsyncChatClient,
+    ChatClient,
+    ModelConfigError,
+    ModelRequestError,
+    ModelResponseError,
+    ModelSettings,
+    create_async_chat_client,
+    create_chat_client,
+    load_model_config,
+)
+from video_captioning.inference.messages import (
+    build_frame_grids_context,
+    build_frame_grids_messages,
+    build_image_messages,
+    build_individual_frames_messages,
+)
+SAMPLE_GRIDS_META = [
+    {
+        "frame_count": 10,
+        "cols": 4,
+        "rows": 4,
+        "empty_cells": 6,
+        "width_px": 512,
+        "height_px": 512,
+    },
+    {
+        "frame_count": 4,
+        "cols": 4,
+        "rows": 4,
+        "empty_cells": 12,
+        "width_px": 512,
+        "height_px": 384,
+    },
+]
+
+
+class ModelConfigTests(unittest.TestCase):
+    def test_missing_api_key_raises_clear_error(self) -> None:
+        with patch.dict(os.environ, {"MODEL_PROVIDER": "openrouter", "OPENROUTER_MODEL": "test"}, clear=True):
+            with self.assertRaisesRegex(ModelConfigError, "OPENROUTER_API_KEY"):
+                load_model_config(settings=ModelSettings(_env_file=None))
+
+    def test_unknown_provider_raises_clear_error(self) -> None:
+        with patch.dict(os.environ, {"MODEL_PROVIDER": "unknown"}, clear=True):
+            with self.assertRaisesRegex(ModelConfigError, "Unsupported model provider"):
+                load_model_config(settings=ModelSettings(_env_file=None))
+
+
+def _settings(**env: str) -> ModelSettings:
+    with patch.dict(os.environ, env, clear=True):
+        return ModelSettings(_env_file=None)
+
+
+class ModelSettingsTests(unittest.TestCase):
+    def test_whitespace_only_values_count_as_unset_and_are_stripped(self) -> None:
+        settings = _settings(
+            MODEL_BASE_URL="   ",
+            MODEL_PROVIDER=" Fireworks ",
+            FIREWORKS_MODEL="  accounts/x/models/y  ",
+            FIREWORKS_API_KEY=" fw-key ",
+        )
+        self.assertIsNone(settings.model_base_url)
+        self.assertEqual(settings.model_provider, "fireworks")
+        self.assertEqual(settings.model_for("fireworks"), "accounts/x/models/y")
+        config = load_model_config(settings=settings)
+        self.assertEqual(config.base_url, "https://api.fireworks.ai/inference/v1")
+        self.assertEqual(config.api_key, "fw-key")
+
+    def test_base_url_is_stripped(self) -> None:
+        settings = _settings(MODEL_BASE_URL="  https://proxy.test/v1/  ", OPENROUTER_API_KEY="k")
+        config = load_model_config(model="m", settings=settings)
+        self.assertEqual(config.base_url, "https://proxy.test/v1")
+
+    def test_blank_provider_falls_back_to_default(self) -> None:
+        self.assertEqual(_settings(MODEL_PROVIDER="  ").model_provider, "openrouter")
+
+    def test_blank_explicit_values_fall_back_to_settings(self) -> None:
+        settings = _settings(OPENROUTER_API_KEY="k", OPENROUTER_MODEL="env-model")
+        config = load_model_config(provider=" ", model="  ", base_url=" ", settings=settings)
+        self.assertEqual((config.provider, config.model), ("openrouter", "env-model"))
+        self.assertEqual(config.base_url, "https://openrouter.ai/api/v1")
+
+    def test_non_finite_numbers_are_rejected(self) -> None:
+        for name, value in (
+            ("MODEL_TIMEOUT_SECONDS", "inf"),
+            ("MODEL_TIMEOUT_SECONDS", "nan"),
+            ("MODEL_TEMPERATURE", "nan"),
+            ("MODEL_TEMPERATURE", "-inf"),
+        ):
+            with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                _settings(**{name: value})
+
+    def test_api_key_is_not_in_repr(self) -> None:
+        config = load_model_config(api_key="sk-SECRET", model="m", settings=_settings())
+        self.assertNotIn("sk-SECRET", repr(config))
+
+
+class ChatClientTests(unittest.TestCase):
+    @patch("video_captioning.inference.client.OpenAI")
+    def test_openrouter_chat_request(self, openai_class: Mock) -> None:
+        sdk_client = openai_class.return_value
+        sdk_client.with_options.return_value = sdk_client
+        sdk_client.chat.completions.create.return_value = _completion("hello")
+
+        client = create_chat_client(
+            provider="openrouter", api_key="secret", model="openai/test",
+            temperature=0.2, max_tokens=123, settings=_settings(),
+        )
+        result = client.chat([{"role": "user", "content": "Hi"}])
+
+        self.assertEqual(result, "hello")
+        openai_class.assert_called_once_with(
+            api_key="secret", base_url="https://openrouter.ai/api/v1", timeout=60.0, max_retries=2,
+        )
+        sdk_client.with_options.assert_called_once_with(timeout=60.0)
+        sdk_client.chat.completions.create.assert_called_once_with(
+            model="openai/test",
+            messages=[{"role": "user", "content": "Hi"}],
+            temperature=0.2,
+            max_tokens=123,
+            stream=False,
+        )
+
+    @patch("video_captioning.inference.client.OpenAI")
+    def test_per_call_overrides_and_fireworks_defaults(self, openai_class: Mock) -> None:
+        sdk_client = openai_class.return_value
+        sdk_client.with_options.return_value = sdk_client
+        sdk_client.chat.completions.create.return_value = _completion("done")
+
+        with create_chat_client(
+            provider="fireworks", api_key="secret", model="accounts/fireworks/models/test",
+            settings=_settings(),
+        ) as client:
+            client.chat([{"role": "user", "content": "x"}], temperature=0.0, max_tokens=5, timeout_seconds=9)
+
+        openai_class.assert_called_once_with(
+            api_key="secret", base_url="https://api.fireworks.ai/inference/v1", timeout=60.0, max_retries=2,
+        )
+        sdk_client.with_options.assert_called_once_with(timeout=9)
+        kwargs = sdk_client.chat.completions.create.call_args.kwargs
+        self.assertEqual((kwargs["temperature"], kwargs["max_tokens"]), (0.0, 5))
+        sdk_client.close.assert_called_once_with()
+
+    def test_sdk_errors_become_model_request_errors(self) -> None:
+        import httpx
+        import openai
+
+        sdk = Mock()
+        sdk.with_options.return_value = sdk
+        sdk.chat.completions.create.side_effect = openai.APIConnectionError(
+            request=httpx.Request("POST", "https://api.test/v1")
+        )
+        client = ChatClient(load_model_config(api_key="k", model="m", settings=_settings()), sdk_client=sdk)
+        with self.assertRaises(ModelRequestError):
+            client.chat([{"role": "user", "content": "x"}])
+
+    def test_empty_messages_and_bad_responses_are_rejected(self) -> None:
+        sdk = Mock()
+        sdk.with_options.return_value = sdk
+        sdk.chat.completions.create.return_value = SimpleNamespace(choices=[])
+        client = ChatClient(load_model_config(api_key="k", model="m", settings=_settings()), sdk_client=sdk)
+        with self.assertRaises(ModelRequestError):
+            client.chat([])
+        with self.assertRaises(ModelResponseError):
+            client.chat([{"role": "user", "content": "x"}])
+
+
+class AsyncChatClientTests(unittest.IsolatedAsyncioTestCase):
+    @patch("video_captioning.inference.client.AsyncOpenAI")
+    async def test_async_chat_request_and_close(self, async_openai_class: Mock) -> None:
+        sdk_client = async_openai_class.return_value
+        sdk_client.with_options.return_value = sdk_client
+        sdk_client.chat.completions.create = AsyncMock(return_value=_completion("async hello"))
+        sdk_client.close = AsyncMock()
+
+        async with create_async_chat_client(
+            provider="openrouter", api_key="secret", model="openai/test",
+            temperature=0.2, max_tokens=123, settings=_settings(),
+        ) as client:
+            self.assertIsInstance(client, AsyncChatClient)
+            result = await client.chat([{"role": "user", "content": "Hi"}])
+
+        self.assertEqual(result, "async hello")
+        sdk_client.chat.completions.create.assert_awaited_once_with(
+            model="openai/test",
+            messages=[{"role": "user", "content": "Hi"}],
+            temperature=0.2,
+            max_tokens=123,
+            stream=False,
+        )
+        sdk_client.close.assert_awaited_once_with()
+
+
+class ModelClientMessageTests(unittest.TestCase):
+    def test_build_image_messages_normalizes_raw_base64(self) -> None:
+        messages = build_image_messages(
+            ["abc123", "data:image/png;base64,xyz789"],
+            "System",
+            "Describe.",
+            image_mime_type="image/png",
+        )
+
+        content = messages[1]["content"]
+        self.assertEqual(content[1]["image_url"]["url"], "data:image/png;base64,abc123")
+        self.assertEqual(content[2]["image_url"]["url"], "data:image/png;base64,xyz789")
+
+    def test_build_image_messages_rejects_empty_images(self) -> None:
+        with self.assertRaisesRegex(ModelRequestError, "images_base64"):
+            build_image_messages([], "System", "Describe.")
+
+    def test_build_frame_grids_context_includes_each_grid(self) -> None:
+        context = build_frame_grids_context(SAMPLE_GRIDS_META, image_count=2)
+
+        self.assertIn("2 base64-encoded JPEG image(s)", context)
+        self.assertIn("Image 1: 10 frame(s) in a 4x4 grid (512x512 px)", context)
+        self.assertIn("Image 2: 4 frame(s) in a 4x4 grid (512x384 px)", context)
+        self.assertIn("solid black", context)
+
+    def test_individual_frames_carry_timestamps(self) -> None:
+        messages = build_individual_frames_messages(
+            ["f1", "f2"], "System", "Describe.", frame_timestamps=[0.0, 1.25]
+        )
+        text = messages[1]["content"][0]["text"]
+        self.assertIn("Image 2: video frame at 1.2 seconds.", text)
+        with self.assertRaisesRegex(ModelRequestError, "same length"):
+            build_individual_frames_messages(["f1"], "S", "U", frame_timestamps=[])
+
+    def test_build_frame_grids_messages_adds_all_images(self) -> None:
+        messages = build_frame_grids_messages(
+            ["grid1", "grid2"],
+            "System",
+            "Describe.",
+            grids_meta=SAMPLE_GRIDS_META,
+        )
+        content = messages[1]["content"]
+
+        self.assertIn("Describe.", content[0]["text"])
+        self.assertEqual(len([part for part in content if part["type"] == "image_url"]), 2)
+
+
+def _completion(content: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=SimpleNamespace(content=content)),
+        ],
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

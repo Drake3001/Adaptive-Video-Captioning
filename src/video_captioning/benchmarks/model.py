@@ -27,11 +27,17 @@ from video_captioning.schemas import VideoTask, require_valid_tasks
 from video_captioning.workflow.errors import public_error
 from video_captioning.benchmarks.preprocessing import benchmark_preprocessing_config
 from video_captioning.io.download import resolve_video_path
-from video_captioning.models.api import create_async_model_client, create_model_client
-from video_captioning.models.client import AsyncModelClient, ModelClient
-from video_captioning.models.config import ModelConfig
-from video_captioning.models.prompts import Prompt, load_prompts
-from video_captioning.models.types import ModelRequestError
+from video_captioning.inference import (
+    AsyncChatClient,
+    ChatClient,
+    ModelConfig,
+    ModelRequestError,
+    Prompt,
+    create_chat_client,
+    load_model_config,
+    load_prompts,
+)
+from video_captioning.inference.messages import build_frame_grids_messages
 from video_captioning.preprocessing import PreprocessingConfig, VideoProcessor
 from video_captioning.preprocessing.config import (
     DEFAULT_GRID_COLS,
@@ -129,7 +135,7 @@ def _task_status_from_outputs(outputs: list[dict]) -> str:
 
 def process_task(
     task: VideoTask,
-    model_client: ModelClient,
+    model_client: ChatClient,
     videos_dir: Path,
     skip_download: bool,
     fps: float,
@@ -181,11 +187,10 @@ def process_task(
             continue
 
         try:
-            response = model_client.generate_from_frame_grids(
-                grids_b64,
-                prompt.system,
-                prompt.user,
-                grids_meta=grids_meta,
+            response = model_client.chat(
+                build_frame_grids_messages(
+                    grids_b64, prompt.system, prompt.user, grids_meta=grids_meta
+                )
             )
         except ModelRequestError as exc:
             elapsed_s = round(time.perf_counter() - call_start, 4)
@@ -283,7 +288,7 @@ def _log_completed_tasks(
 async def run_model_benchmark_task(
     task: VideoTask,
     *,
-    model_client: AsyncModelClient,
+    model_client: AsyncChatClient,
     videos_dir: Path,
     skip_download: bool,
     prompts: list[Prompt],
@@ -322,11 +327,10 @@ async def run_model_benchmark_task(
 
         try:
             async with workers.inference_slots:
-                response = await model_client.generate_from_frame_grids(
-                    grids_b64,
-                    prompt.system,
-                    prompt.user,
-                    grids_meta=grids_meta,
+                response = await model_client.chat(
+                    build_frame_grids_messages(
+                        grids_b64, prompt.system, prompt.user, grids_meta=grids_meta
+                    )
                 )
         except ModelRequestError as exc:
             elapsed_s = round(time.perf_counter() - call_start, 4)
@@ -379,7 +383,7 @@ async def run_model_benchmark_task(
 async def run_model_benchmark_tasks(
     tasks: list[VideoTask],
     *,
-    model_client: AsyncModelClient,
+    model_client: AsyncChatClient,
     videos_dir: Path,
     skip_download: bool,
     prompts: list[Prompt],
@@ -414,30 +418,21 @@ async def _run_parallel_benchmark(
     concurrency: ConcurrencyConfig,
     model_config: ModelConfig,
 ) -> list[dict]:
-    model_client = create_async_model_client(
-        provider=model_config.provider,
-        api_key=model_config.api_key,
-        model=model_config.model,
-        base_url=model_config.base_url,
-        timeout_seconds=model_config.timeout_seconds,
-        temperature=model_config.temperature,
-        max_tokens=model_config.max_tokens,
-    )
-
     def on_error(task: VideoTask, error: Exception) -> dict:
         return _handle_bench_task_error(task, error, model_config)
 
-    return await run_model_benchmark_tasks(
-        task_list,
-        model_client=model_client,
-        videos_dir=videos_path,
-        skip_download=skip_download,
-        prompts=prompts,
-        include_responses=include_responses,
-        preprocessing=preprocessing,
-        concurrency=concurrency,
-        on_error=on_error,
-    )
+    async with AsyncChatClient(model_config) as model_client:
+        return await run_model_benchmark_tasks(
+            task_list,
+            model_client=model_client,
+            videos_dir=videos_path,
+            skip_download=skip_download,
+            prompts=prompts,
+            include_responses=include_responses,
+            preprocessing=preprocessing,
+            concurrency=concurrency,
+            on_error=on_error,
+        )
 
 
 def main(
@@ -517,41 +512,41 @@ def main(
     all_runs: list[dict] = []
     for run_idx in range(runs):
         if sequential:
-            model_client = create_model_client(
+            with create_chat_client(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout_seconds=timeout_seconds,
-            )
-            run_results: list[dict] = []
-            for task in task_list:
-                try:
-                    result = process_task(
-                        task,
-                        model_client,
-                        videos_path,
-                        skip_download,
-                        fps,
-                        max_dim,
-                        prune_threshold,
-                        grid_cols,
-                        grid_rows,
-                        max_frames,
-                        prompts,
-                        include_responses,
-                    )
-                except (
-                    PreprocessingError,
-                    ModelRequestError,
-                    KeyError,
-                    FileNotFoundError,
-                    OSError,
-                ) as exc:
-                    result = _handle_bench_task_error(task, exc, model_client.config)
+            ) as model_client:
+                run_results: list[dict] = []
+                for task in task_list:
+                    try:
+                        result = process_task(
+                            task,
+                            model_client,
+                            videos_path,
+                            skip_download,
+                            fps,
+                            max_dim,
+                            prune_threshold,
+                            grid_cols,
+                            grid_rows,
+                            max_frames,
+                            prompts,
+                            include_responses,
+                        )
+                    except (
+                        PreprocessingError,
+                        ModelRequestError,
+                        KeyError,
+                        FileNotFoundError,
+                        OSError,
+                    ) as exc:
+                        result = _handle_bench_task_error(task, exc, model_client.config)
 
-                run_results.append(result)
+                    run_results.append(result)
             _log_completed_tasks(run_results, run_idx=run_idx, runs=runs)
         else:
-            sync_model_client = create_model_client(
+            model_config = load_model_config(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout_seconds=timeout_seconds,
@@ -565,7 +560,7 @@ def main(
                     include_responses=include_responses,
                     preprocessing=preprocessing,
                     concurrency=concurrency,
-                    model_config=sync_model_client.config,
+                    model_config=model_config,
                 )
             )
             _log_completed_tasks(run_results, run_idx=run_idx, runs=runs)

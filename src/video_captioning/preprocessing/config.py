@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -54,7 +54,7 @@ class SamplingConfig(_Section):
     context_frames: int = Field(
         DEFAULT_CONTEXT_FRAMES, ge=0, description="adaptive only: background context frames"
     )
-    seed: int | None = Field(None, description="adaptive only: fixes the random selection")
+    seed: Annotated[int, Field(ge=0)] | None = Field(None, description="adaptive only: fixes the random selection")
 
 
 class PruningConfig(_Section):

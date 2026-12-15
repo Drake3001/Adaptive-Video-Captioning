@@ -1,6 +1,8 @@
+"""OpenAI-style chat messages for text, image, grid and frame requests."""
+
 from typing import Any
 
-from video_captioning.models.types import ModelRequestError
+from video_captioning.inference.errors import ModelRequestError
 
 DEFAULT_IMAGE_MIME_TYPE = "image/jpeg"
 

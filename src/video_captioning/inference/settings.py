@@ -36,9 +36,10 @@ class ModelSettings(BaseSettings):
         extra="ignore",
         frozen=True,
         protected_namespaces=(),
+        allow_inf_nan=False,
     )
 
-    model_provider: str = DEFAULT_PROVIDER
+    model_provider: str | None = DEFAULT_PROVIDER
     model_base_url: str | None = None
     model_timeout_seconds: float = Field(DEFAULT_TIMEOUT_SECONDS, gt=0)
     model_temperature: float = Field(DEFAULT_TEMPERATURE, ge=0, le=2)
@@ -49,10 +50,18 @@ class ModelSettings(BaseSettings):
     fireworks_api_key: SecretStr | None = None
     fireworks_model: str | None = None
 
-    @field_validator("model_provider")
+    @field_validator("model_provider", "model_base_url", "openrouter_model", "fireworks_model", mode="before")
     @classmethod
-    def _normalise_provider(cls, value: str) -> str:
-        return value.strip().lower()
+    def _blank_is_unset(cls, value: object) -> object:
+        """Strip surrounding whitespace; whitespace-only values count as unset."""
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("model_provider", mode="after")
+    @classmethod
+    def _normalise_provider(cls, value: str | None) -> str:
+        return (value or DEFAULT_PROVIDER).lower()
 
     @field_validator("openrouter_api_key", "fireworks_api_key")
     @classmethod
@@ -72,6 +81,4 @@ class ModelSettings(BaseSettings):
 
     def model_for(self, provider: str) -> str | None:
         value = getattr(self, f"{provider}_model", None)
-        if not isinstance(value, str):
-            return None
-        return value.strip() or None
+        return value if isinstance(value, str) else None

@@ -1,6 +1,12 @@
 import unittest
 
-from video_captioning.models.prompts import list_prompt_names, load_prompt, load_prompts
+from video_captioning.inference import (
+    list_caption_styles,
+    list_prompt_names,
+    load_caption_template,
+    load_prompt,
+    load_prompts,
+)
 
 
 class PromptLoaderTests(unittest.TestCase):
@@ -26,6 +32,17 @@ class PromptLoaderTests(unittest.TestCase):
         prompts = load_prompts(["structured_breakdown"])
         self.assertEqual(len(prompts), 1)
         self.assertEqual(prompts[0].name, "structured_breakdown")
+
+    def test_all_eight_packaged_prompts_load(self) -> None:
+        self.assertEqual(
+            list_prompt_names(),
+            ["concise_factual", "detailed_chronological", "detailed_chronological_frames", "structured_breakdown"],
+        )
+        for prompt in load_prompts():
+            self.assertTrue(prompt.system and prompt.user)
+        for style in list_caption_styles():
+            self.assertIn("[INSERT_VIDEO_JSON_HERE]", load_caption_template(style))
+        self.assertEqual(len(list_prompt_names()) + len(list_caption_styles()), 8)
 
     def test_load_prompt_unknown_raises(self) -> None:
         with self.assertRaises(FileNotFoundError):

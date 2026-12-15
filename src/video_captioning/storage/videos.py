@@ -45,10 +45,9 @@ class VideoStore:
 
     - Downloads: a ``.read-<random>{ext}`` hard link (or ``0600`` copy) of the
       checked body, taken before the atomic publication.
-    - Existing files (symlinks followed): a hard link in the directory; on a
-      read-only filesystem the file's real path itself (nothing can change
-      it, nothing is copied); otherwise a ``0600`` copy, in a private
-      temporary directory if the video directory is not writable.
+    - Existing files (symlinks followed): a hard link in the directory or a
+      private ``0600`` copy. If the video directory is not writable, the copy
+      goes into a private temporary directory.
 
     Hard links share the file's inode, so writers must replace video files
     atomically (``rename``) rather than modify them in place. :meth:`release`
@@ -79,7 +78,7 @@ class VideoStore:
     def fetch(self, task: VideoTask, cancel: threading.Event | None = None) -> Path:
         path = self.path_for(task)
         if self.download:
-            snapshot = Snapshot(self.directory / snapshot_name(path.suffix), owned=True)
+            snapshot = Snapshot(self.directory / snapshot_name(path.suffix))
             download_video(
                 task.video_url,
                 self.directory,

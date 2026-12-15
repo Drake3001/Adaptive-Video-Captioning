@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from video_captioning.schemas import VideoTask
@@ -94,19 +95,33 @@ class ReadOnlyStoreTests(Base):
         self.assertEqual(self.leftovers(), [])
         self.assertEqual((self.root / "a.mp4").read_bytes(), b"AAAA")
 
-    def test_read_only_filesystem_reads_the_real_file_without_copying(self) -> None:
-        (self.root / "a.mp4").write_bytes(b"AAAA")
-        (self.videos / "v1.mp4").symlink_to(self.root / "a.mp4")
+    def test_read_only_mount_survives_replace_through_writable_alias(self) -> None:
+        source = self.videos / "v1.mp4"
+        source.write_bytes(b"OLD")
         store = VideoStore(self.videos, download=False)
+        real_copy = snapshot_module.private_copy
+
+        def copy(fd: int, target: Path) -> None:
+            if target.parent == self.videos:
+                raise OSError(errno.EROFS, "Read-only")
+            real_copy(fd, target)
+
         with (
             patch.object(snapshot_module.os, "link", side_effect=OSError(errno.EROFS, "Read-only")),
-            patch.object(snapshot_module, "is_read_only", return_value=True),
-            patch.object(snapshot_module, "private_copy", side_effect=AssertionError("copied")),
+            patch.object(snapshot_module, "private_copy", copy),
+            patch.object(os, "fstatvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)),
         ):
             path = store.fetch(TASK)
-        self.assertEqual(path, (self.root / "a.mp4").resolve())
-        store.release(path)
-        self.assertEqual((self.root / "a.mp4").read_bytes(), b"AAAA")  # not removed
+        try:
+            self.assertEqual(path.read_bytes(), b"OLD")
+            replacement = self.root / "replacement"
+            replacement.write_bytes(b"NEW")
+            os.replace(replacement, source)
+            self.assertEqual(path.read_bytes(), b"OLD")
+        finally:
+            store.release(path)
+        self.assertEqual(source.read_bytes(), b"NEW")
+        self.assertFalse(path.exists())
 
     def test_unwritable_directory_falls_back_to_a_temporary_copy(self) -> None:
         (self.videos / "v1.mp4").write_bytes(b"DATA")
@@ -120,7 +135,6 @@ class ReadOnlyStoreTests(Base):
         store = VideoStore(self.videos, download=False)
         with (
             patch.object(snapshot_module.os, "link", side_effect=OSError(errno.EROFS, "Read-only")),
-            patch.object(snapshot_module, "is_read_only", return_value=False),
             patch.object(snapshot_module, "private_copy", copy),
         ):
             path = store.fetch(TASK)

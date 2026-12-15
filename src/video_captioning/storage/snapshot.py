@@ -10,8 +10,8 @@ name meanwhile (publishers replace files atomically with ``rename``).
   package replaces them atomically instead.
 - Where a link is impossible, a full copy is made into a new file created
   with ``O_EXCL`` and mode ``0600``; a failed copy removes only that new file.
-- A file on a read-only filesystem cannot be replaced or modified at all, so
-  its resolved real path is used directly and nothing is copied.
+  A read-only mount can still have a writable alias where another process
+  replaces the source, so its original path is never a snapshot.
 
 Symbolic links are always followed: a snapshot holds the file a link pointed
 to when the snapshot was taken, never the link itself.
@@ -35,8 +35,6 @@ COPY_CHUNK = 1024 * 1024
 @dataclass(frozen=True)
 class Snapshot:
     path: Path
-    owned: bool
-    """Whether :func:`remove_snapshot` deletes ``path`` (``False`` for a read-only original)."""
     temp_dir: Path | None = None
     """Private directory holding ``path``, removed with it."""
 
@@ -85,9 +83,7 @@ def snapshot_for_read(source: Path, directory: Path) -> Snapshot:
     read-only.
 
     1. A hard link in ``directory``.
-    2. If that is impossible and the file lies on a read-only filesystem, its
-       real path (nothing can change it there; no copy).
-    3. Otherwise a ``0600`` copy in ``directory``, or, if ``directory`` is not
+    2. Otherwise a private copy in ``directory``, or, if that directory is not
        writable, in a new private temporary directory.
 
     Raises ``FileNotFoundError`` if ``source`` (or ``directory``) is missing.
@@ -97,23 +93,17 @@ def snapshot_for_read(source: Path, directory: Path) -> Snapshot:
         # The resolved file, never a symlink (``link`` does not follow it on
         # Linux). If it is replaced meanwhile, either version is a whole file.
         os.link(os.path.realpath(source), linked)
-        return Snapshot(linked, owned=True)
+        return Snapshot(linked)
     except FileNotFoundError:
         raise
     except OSError:
         pass
 
     with open(source, "rb") as src:
-        opened = os.fstat(src.fileno())
-        if is_read_only(src.fileno()):
-            real = Path(os.path.realpath(source))
-            current = os.stat(real)
-            if (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino):
-                return Snapshot(real, owned=False)
         copied = directory / snapshot_name(source.suffix)
         try:
             private_copy(src.fileno(), copied)
-            return Snapshot(copied, owned=True)
+            return Snapshot(copied)
         except FileExistsError:
             raise
         except OSError:
@@ -125,20 +115,10 @@ def snapshot_for_read(source: Path, directory: Path) -> Snapshot:
         except BaseException:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise
-        return Snapshot(copied, owned=True, temp_dir=temp_dir)
-
-
-def is_read_only(fd: int) -> bool:
-    """Whether the open file ``fd`` lies on a filesystem mounted read-only."""
-    try:
-        return bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
-    except (OSError, AttributeError):
-        return False
+        return Snapshot(copied, temp_dir=temp_dir)
 
 
 def remove_snapshot(snapshot: Snapshot) -> None:
-    if not snapshot.owned:
-        return
     snapshot.path.unlink(missing_ok=True)
     if snapshot.temp_dir is not None:
         shutil.rmtree(snapshot.temp_dir, ignore_errors=True)

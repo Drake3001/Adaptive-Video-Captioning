@@ -221,11 +221,12 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertTrue(0 < activity[60] < activity[240] < activity[150])
 
     def test_constant_signal_is_flat(self) -> None:
-        for value in (0.0, 1.5, 30.0, 500.0):
+        # Below the noise floor: no activity. Above it: recognised everywhere,
+        # but nothing stands out, so it stays at the lowest recognised level.
+        for value, expected in ((0.0, 0.0), (1.5, 0.0), (30.0, 0.05), (500.0, 0.05)):
             with self.subTest(value=value):
                 activity = _activity(np.full(300, value))
-                self.assertEqual(len(set(activity.tolist())), 1)
-                self.assertEqual(activity[0], 0.0)  # nothing stands out
+                self.assertTrue(np.allclose(activity, expected, atol=1e-12))
 
     def test_dense_signal_uses_the_range_and_keeps_order(self) -> None:
         rng = np.random.default_rng(1)
@@ -233,7 +234,65 @@ class ReviewRegressionTests(unittest.TestCase):
         activity = _activity(motion, smoothing_seconds=0)
         self.assertTrue(np.all(np.diff(activity) >= 0))
         self.assertGreater(activity[-1], 0.55)
-        self.assertEqual(activity[0], 0.0)
+        self.assertAlmostEqual(activity[0], 0.05)  # weakest, but recognised (5 > floor 2)
+
+    def test_distant_peak_does_not_erase_recognisable_motion(self) -> None:
+        # Review of 3a959d5: both reproduced cases gave 0 for the moderate segment.
+        motion = np.zeros(600)
+        motion[20:53] = 10.0
+        alone = _activity(motion)[36]
+        motion[300:312] = 110.0
+        activity = _activity(motion)
+        self.assertAlmostEqual(activity[36], alone)  # the useful 95th percentile is not raised
+        self.assertGreater(activity[36], 0.3)
+        motion = np.zeros(600)
+        motion[20:25] = 10.0
+        motion[300] = 255.0
+        activity = _activity(motion)
+        self.assertGreater(activity[22], 0.0)
+        self.assertGreater(activity[300], activity[22])
+
+    def test_moderate_motion_survives_any_distant_peak(self) -> None:
+        for fps in self.FPS:
+            for count_seconds in (10, 20, 60):
+                for seg_frames in (3, 5, 33):
+                    for amplitude in (50.0, 110.0, 255.0, 1_000.0, 1e6):
+                        for peak_frames in (1, 12):
+                            with self.subTest(fps=fps, n=count_seconds, seg=seg_frames,
+                                              amp=amplitude, peak=peak_frames):
+                                count = int(count_seconds * fps)
+                                motion = np.zeros(count)
+                                motion[20 : 20 + seg_frames] = 10.0
+                                middle = count // 2
+                                motion[middle : middle + peak_frames] = amplitude
+                                inside = 20 + seg_frames // 2
+                                self.assertGreater(_activity(motion, fps=fps)[inside], 0.0)
+                                # Per-frame strength (no smoothing): the peak is not weaker.
+                                raw = _activity(motion, fps=fps, smoothing_seconds=0)
+                                self.assertGreater(raw[inside], 0.0)
+                                self.assertGreaterEqual(raw[middle], raw[inside])
+
+    def test_stronger_rare_peaks_stay_ordered(self) -> None:
+        for fps in self.FPS:
+            with self.subTest(fps=fps):
+                count = int(20 * fps)
+                positions = [int(k * fps) for k in (3, 7, 11, 15)]
+                motion = np.zeros(count)
+                motion[positions] = [8.0, 30.0, 90.0, 400.0]
+                activity = _activity(motion, fps=fps)[positions]
+                self.assertTrue(np.all(activity > 0))
+                self.assertTrue(np.all(np.diff(activity) >= 0), activity)
+                self.assertGreater(activity[2], activity[0])
+
+    def test_recognition_does_not_depend_on_other_frames(self) -> None:
+        # The same weak frame is recognised or not regardless of what else happens.
+        for weak, expected in ((2.5, False), (3.2, True)):
+            for other in (0.0, 50.0, 5_000.0):
+                with self.subTest(weak=weak, other=other):
+                    motion = np.zeros(300)
+                    motion[50] = weak
+                    motion[250] = other
+                    self.assertEqual(bool(_activity(motion, smoothing_seconds=0)[50] > 0), expected)
 
     def test_noise_is_thresholded_before_smoothing(self) -> None:
         # Sub-threshold noise next to a peak is not averaged into neighbours.

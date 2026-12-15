@@ -2,8 +2,9 @@
 
 Adaptive sampling is split into streaming scoring and budget allocation on
 lightweight per-frame metadata (``allocation``). ``activity`` provides the
-per-frame activity signal for proportional allocation; it is not used by the
-default ``adaptive`` method.
+per-frame activity signal and ``proportional`` the allocator that spreads a
+frame budget over time by that signal; neither is used by the default
+``adaptive`` method yet.
 """
 
 from video_captioning.preprocessing.sampling.activity import (
@@ -22,11 +23,17 @@ from video_captioning.preprocessing.sampling.allocation import (
     SamplingRandom,
 )
 from video_captioning.preprocessing.sampling.change_detector import DetectorState
+from video_captioning.preprocessing.sampling.proportional import (
+    ActivitySignal,
+    ProportionalAllocationConfig,
+    ProportionalAllocator,
+)
 from video_captioning.preprocessing.sampling.types import SampledFrames
 from video_captioning.preprocessing.sampling.uniform import UniformSampler
 
 __all__ = [
     "ActivityScorer",
+    "ActivitySignal",
     "ActivityScoringConfig",
     "ActivityTimeline",
     "AdaptiveSampler",
@@ -37,6 +44,8 @@ __all__ = [
     "FrameMark",
     "GaussianAllocator",
     "GaussianCandidates",
+    "ProportionalAllocationConfig",
+    "ProportionalAllocator",
     "SampledFrames",
     "SamplingRandom",
     "UniformSampler",

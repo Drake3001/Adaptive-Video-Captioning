@@ -121,11 +121,14 @@ class AllocationContractTests(unittest.TestCase):
             ([1.0, 2], "integers"),
             ([1, 2.5], "integers"),
             ([np.bool_(True)], "integers"),
+            ([np.timedelta64(1)], "integers"),
+            ([np.float32(1.0)], "integers"),
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(AllocationError, message):
                 check_allocation(bad, budget, available)
 
     def test_numpy_integers_are_accepted_and_returned_as_int(self) -> None:
+        self.assertEqual(check_allocation([np.uint16(1), np.int32(3)], AllocationBudget(3, 0), {1, 3}), [1, 3])
         result = check_allocation(np.array([1, 3], dtype=np.int64), AllocationBudget(3, 0), {1, 3})
         self.assertEqual(result, [1, 3])
         self.assertTrue(all(type(value) is int for value in result))
@@ -139,6 +142,7 @@ class AllocationContractTests(unittest.TestCase):
             ([mark], [FrameMark(index=5, timestamp=5 / 30, score=2.0)], "different marks"),
             ([FrameMark(index=True, timestamp=0.0, score=0.0)], [], "integers"),
             ([FrameMark(index=1.0, timestamp=0.0, score=0.0)], [], "integers"),
+            ([FrameMark(index=np.timedelta64(1), timestamp=0.0, score=0.0)], [], "integers"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 GaussianCandidates(important, background, 1.0)

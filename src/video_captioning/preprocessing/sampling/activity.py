@@ -19,10 +19,15 @@ same at 24, 30 or 60 FPS. A change shows up on the frame where it happens;
 after a lasting change (a cut) the signal still rises for about three fast
 time constants (0.15 s by default) and fades within about two slow ones.
 
-Each signal is then normalised robustly to [0, 1] (:func:`normalize_robust`)
-and the two are combined with ``motion_weight`` and ``structure_weight``.
-Values below ``noise_threshold`` are set to 0 *before* smoothing, so noise is
-never spread into neighbouring frames. The result mixes the thresholded value
+Whether a frame shows activity at all is decided on an absolute scale that
+does not depend on the rest of the video (:func:`absolute_evidence`: the
+amount above ``noise_floor`` in units of ``min_range``, combined with the
+weights): frames below ``noise_threshold`` are set to 0 *before* smoothing,
+so noise is never spread into neighbouring frames, and a distant strong peak
+can never erase recognisable motion elsewhere. How strong a recognised frame
+is comes from the robust normalisation (:func:`normalize_robust`), combined
+with ``motion_weight`` and ``structure_weight``; a recognised frame keeps at
+least ``noise_threshold``, so the order of stronger frames is unchanged. The result mixes the thresholded value
 of each frame (``raw_weight``) with a short centred moving average of it (no
 time shift): the average joins nearby activity, while the raw part keeps a
 single strong impulse visible at any frame rate and its maximum on its own
@@ -46,7 +51,7 @@ from video_captioning.preprocessing.sampling.change_detector import downscale, t
 
 MOTION_PERCENTILE = 95.0
 ACTIVE_PERCENTILE = 90.0
-"""Upper reference among the active values when activity is rare."""
+"""Upper reference among the active values when the 95th percentile is noise."""
 
 
 class ActivityScoringConfig(BaseModel):
@@ -169,13 +174,19 @@ def activity_timeline(
         raise ValueError("motion and structure must be finite")
 
     total = config.motion_weight + config.structure_weight
-    combined = (
-        config.motion_weight / total
-        * normalize_robust(motion, config.motion_noise_floor, config.motion_min_range)
-        + config.structure_weight / total
+    w_motion, w_structure = config.motion_weight / total, config.structure_weight / total
+    strength = (
+        w_motion * normalize_robust(motion, config.motion_noise_floor, config.motion_min_range)
+        + w_structure
         * normalize_robust(structure, config.structure_noise_floor, config.structure_min_range)
     )
-    combined[combined < config.noise_threshold] = 0.0
+    evidence = (
+        w_motion * absolute_evidence(motion, config.motion_noise_floor, config.motion_min_range)
+        + w_structure
+        * absolute_evidence(structure, config.structure_noise_floor, config.structure_min_range)
+    )
+    recognised = (evidence >= config.noise_threshold) & (evidence > 0)
+    combined = np.where(recognised, np.maximum(strength, config.noise_threshold), 0.0)
     smoothed = smooth_centered(combined, smoothing_window(config.smoothing_seconds, fps))
     activity = config.raw_weight * combined + (1.0 - config.raw_weight) * smoothed
     timestamps = np.arange(len(motion), dtype=np.float64) / fps
@@ -188,12 +199,11 @@ def normalize_robust(values: np.ndarray, noise_floor: float, min_range: float) -
     - Values at or below ``noise_floor`` become 0, so static sensor noise is
       not stretched into activity. The lower reference is the 5th percentile,
       but never below the floor.
-    - The upper reference is the 95th percentile, or the 90th percentile of
-      the active values (those above the floor) if that is higher. With rare
-      activity the overall 95th percentile is still noise; the percentile of
-      the active values then sets the scale, so a few distant outliers cannot
-      push a moderate segment down to 0, while isolated peaks of different
-      strength keep their order.
+    - The upper reference is the 95th percentile. Only when that is noise
+      itself (at or below the floor, i.e. activity is rare) the 90th
+      percentile of the active values (those above the floor) is used, so
+      isolated peaks of different strength keep their order. A useful
+      95th percentile is never raised by a few distant outliers.
     - The scale is at least ``min_range``: a nearly constant signal is not
       amplified and a zero range cannot divide by 0.
     - Values above the upper reference are clipped to 1, so a few extreme
@@ -206,12 +216,19 @@ def normalize_robust(values: np.ndarray, noise_floor: float, min_range: float) -
     low = max(float(low_percentile), noise_floor)
     active = values[values > noise_floor]
     high = float(high_percentile)
-    if active.size:
-        high = max(high, float(np.percentile(active, ACTIVE_PERCENTILE)))
+    if high <= noise_floor and active.size:
+        high = float(np.percentile(active, ACTIVE_PERCENTILE))
     scale = max(high - low, min_range)
     normalized = np.clip((values - low) / scale, 0.0, 1.0)
     normalized[values <= noise_floor] = 0.0
     return normalized
+
+
+def absolute_evidence(values: np.ndarray, noise_floor: float, min_range: float) -> np.ndarray:
+    """How far each value is above ``noise_floor``, in units of ``min_range``,
+    clipped to [0, 1]. It depends on the value only, not on the other frames."""
+    values = np.asarray(values, dtype=np.float64)
+    return np.clip((values - noise_floor) / min_range, 0.0, 1.0)
 
 
 def smoothing_window(seconds: float, fps: float) -> int:

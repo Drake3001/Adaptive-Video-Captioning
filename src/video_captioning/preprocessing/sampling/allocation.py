@@ -84,8 +84,14 @@ class AllocationError(ValueError):
 
 
 def _is_index(value: object) -> bool:
-    """A Python or NumPy integer; ``bool`` and floats (even ``1.0``) are not indices."""
-    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+    """A Python ``int`` or a NumPy integer scalar (dtype kind ``i``/``u``).
+
+    ``bool``, floats (even ``1.0``) and ``np.timedelta64`` (a NumPy integer
+    subclass of kind ``m``) are not indices.
+    """
+    if isinstance(value, np.generic):
+        return value.dtype.kind in "iu"
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def check_allocation(

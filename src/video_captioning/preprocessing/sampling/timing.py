@@ -16,7 +16,8 @@ turns that sequence into the times the samplers use:
   and more than ``RESET_PERIODS`` frame periods (e.g. files concatenated
   byte-wise, whose second part starts its clock again), starts a new
   segment: its first frame is placed one period after the previous frame
-  and the following frames keep their spacing from there.
+  and the following frames keep their spacing from there. Only measured
+  timestamps count when detecting a jump, never extrapolated frame times.
 
 :func:`constant_rate_times` is the constant-frame-rate guard: if every time is
 within half a frame period of ``index / fps``, the exact ``index / fps``
@@ -57,6 +58,7 @@ class PresentationClock:
         self.resets = 0
         """Clock resets: new segments whose origin was shifted."""
         self._origin: float | None = None
+        self._last_pts: float | None = None
 
     def __len__(self) -> int:
         return len(self.times)
@@ -72,14 +74,17 @@ class PresentationClock:
                 self._origin = pts - expected
             time = pts - self._origin
             if self.times and time < self.times[-1]:
-                back = self.times[-1] - time
-                if back > RESET_SECONDS and back > RESET_PERIODS * self.period:
+                # Extrapolation may run ahead even when the source PTS increase.
+                back = self._last_pts - pts if self._last_pts is not None else 0.0
+                limit = max(RESET_SECONDS, RESET_PERIODS * self.period)
+                if back > limit and not math.isclose(back, limit, rel_tol=0, abs_tol=1e-9):
                     self.resets += 1
                     self._origin = pts - expected
                     time = expected
                 else:
                     self.reordered += 1
                     time = self.times[-1]
+            self._last_pts = pts
         self.times.append(time)
         return time
 

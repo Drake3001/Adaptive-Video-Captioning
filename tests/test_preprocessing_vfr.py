@@ -161,6 +161,23 @@ class PresentationClockTests(unittest.TestCase):
         np.testing.assert_allclose(times, [0.0, 0.1, 0.2, 0.3, 2.0, 2.1])
         self.assertEqual(clock.missing, 4)
 
+    def test_estimates_cannot_trigger_a_reset(self) -> None:
+        clock = PresentationClock(10.0)
+        times = [clock.next(p) for p in [0.0] + [None] * 9 + [0.3, 0.4, 1.5]]
+        np.testing.assert_allclose(times[-3:], [0.9, 0.9, 1.5])
+        self.assertEqual(clock.resets, 0)
+
+    def test_reset_requires_a_strict_jump_between_measured_timestamps(self) -> None:
+        for fps, jump in [(10.0, 0.5), (2.0, 1.0)]:
+            with self.subTest(fps=fps):
+                clock = PresentationClock(fps)
+                times = [clock.next(p) for p in (0.0, 1.1, round(1.1 - jump, 1), 1.2)]
+                np.testing.assert_allclose(times, [0.0, 1.1, 1.1, 1.2])
+                self.assertEqual(clock.resets, 0)
+                clock.next(None)
+                clock.next(1.2 - jump - 0.001)
+                self.assertEqual(clock.resets, 1)
+
     def test_a_clear_jump_back_starts_a_new_segment(self) -> None:
         clock = PresentationClock(10.0)
         # 1.0 s back is a reset; then equal PTS, 0.05 s of jitter and a forward gap.

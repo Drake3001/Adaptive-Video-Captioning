@@ -90,20 +90,28 @@ async def wait_until_done(future: asyncio.Future) -> None:
 
     The outcome of ``future`` is marked as retrieved but not raised: callers
     read it themselves when they need it.
+
+    A cancellation of the caller is told apart from one of ``future`` by the
+    caller task's pending cancellation count (``Task.cancelling()``), not by
+    whether ``future`` is still running: a request that arrives in the same
+    loop turn in which ``future`` finishes is still re-raised. A cancelled
+    ``future`` alone just ends the wait.
     """
+    task = asyncio.current_task()
+    requests_before = task.cancelling() if task is not None else 0
     deferred: asyncio.CancelledError | None = None
     while not future.done():
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError as error:
-            if not future.done():
+            if task is not None and task.cancelling() > requests_before:
                 deferred = error
         except Exception:
             pass
     if not future.cancelled():
         future.exception()  # mark as retrieved
-    if deferred is not None:
-        raise deferred
+    if task is not None and task.cancelling() > requests_before:
+        raise deferred or asyncio.CancelledError()
 
 
 async def gather_or_cancel[Result](awaitables: Iterable[Awaitable[Result]]) -> list[Result]:

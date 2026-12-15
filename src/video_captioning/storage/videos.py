@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import uuid
 from pathlib import Path
 
 from video_captioning.schemas import VideoTask
@@ -12,11 +11,16 @@ from video_captioning.storage.download import (
     SOCKET_TIMEOUT_SECONDS,
     download_video,
     extension_from_url,
-    snapshot_file,
+)
+from video_captioning.storage.snapshot import (
+    READ_PREFIX,
+    Snapshot,
+    remove_snapshot,
+    snapshot_for_read,
+    snapshot_name,
 )
 
-READ_PREFIX = ".read-"
-"""Private read snapshots are ``.read-<random>{ext}``: hidden, short and unique."""
+__all__ = ["READ_PREFIX", "VideoStore", "expected_video_path"]
 
 
 def expected_video_path(task_id: str, url: str, videos_dir: str | Path) -> Path:
@@ -29,18 +33,28 @@ class VideoStore:
 
     With ``download=True`` every fetch downloads the task's URL and publishes
     it atomically as ``{task_id}{ext}`` (see
-    :mod:`video_captioning.storage.download`); otherwise that file must
-    already exist. Either way the published file stays in the directory.
+    :mod:`video_captioning.storage.download`); the directory is created if
+    needed. With ``download=False`` that file must already exist; the store
+    then only reads: it never creates the directory and does not need write
+    access to it (a read-only mount or a ``0555`` directory works).
 
     ``fetch`` does not return the published file but a private read snapshot
-    of it (``.read-<random>{ext}`` in the same directory: a hard link, or a
-    copy where links are unsupported), taken atomically with the publication
-    or, for existing files, at fetch time. Its content cannot change while it
-    is read, even if another store, pipeline or process downloads the same
-    task id into the same directory meanwhile; :meth:`release` removes it.
-    Snapshots left behind by a crashed process are ordinary files and may be
-    deleted. ``fetch`` blocks and is meant to run in a worker thread;
-    ``cancel`` asks a running download to stop.
+    of it (see :mod:`video_captioning.storage.snapshot`): its content cannot
+    change while it is read, even if another store, pipeline or process
+    publishes the same task id into the same directory meanwhile.
+
+    - Downloads: a ``.read-<random>{ext}`` hard link (or ``0600`` copy) of the
+      checked body, taken before the atomic publication.
+    - Existing files (symlinks followed): a hard link in the directory; on a
+      read-only filesystem the file's real path itself (nothing can change
+      it, nothing is copied); otherwise a ``0600`` copy, in a private
+      temporary directory if the video directory is not writable.
+
+    Hard links share the file's inode, so writers must replace video files
+    atomically (``rename``) rather than modify them in place. :meth:`release`
+    removes what ``fetch`` created. Snapshots left behind by a crashed process
+    are ordinary files and may be deleted. ``fetch`` blocks and is meant to
+    run in a worker thread; ``cancel`` asks a running download to stop.
     """
 
     def __init__(
@@ -55,7 +69,7 @@ class VideoStore:
         self.download = download
         self.timeout_seconds = timeout_seconds
         self.deadline_seconds = deadline_seconds
-        self._snapshots: set[Path] = set()
+        self._snapshots: dict[Path, Snapshot] = {}
         self._lock = threading.Lock()
 
     def path_for(self, task: VideoTask) -> Path:
@@ -64,9 +78,8 @@ class VideoStore:
 
     def fetch(self, task: VideoTask, cancel: threading.Event | None = None) -> Path:
         path = self.path_for(task)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        snapshot = self.directory / f"{READ_PREFIX}{uuid.uuid4().hex[:16]}{path.suffix}"
         if self.download:
+            snapshot = Snapshot(self.directory / snapshot_name(path.suffix), owned=True)
             download_video(
                 task.video_url,
                 self.directory,
@@ -74,21 +87,20 @@ class VideoStore:
                 cancel=cancel,
                 timeout_seconds=self.timeout_seconds,
                 deadline_seconds=self.deadline_seconds,
-                snapshot=snapshot,
+                snapshot=snapshot.path,
             )
         else:
             try:
-                snapshot_file(path, snapshot)
+                snapshot = snapshot_for_read(path, self.directory)
             except FileNotFoundError:
                 raise FileNotFoundError(f"Expected video not found: {path}") from None
         with self._lock:
-            self._snapshots.add(snapshot)
-        return snapshot
+            self._snapshots[snapshot.path] = snapshot
+        return snapshot.path
 
     def release(self, path: Path) -> None:
-        """Remove a snapshot this store returned; other paths are left alone."""
+        """Remove what ``fetch`` created for ``path``; other paths are left alone."""
         with self._lock:
-            if path not in self._snapshots:
-                return
-            self._snapshots.discard(path)
-        path.unlink(missing_ok=True)
+            snapshot = self._snapshots.pop(path, None)
+        if snapshot is not None:
+            remove_snapshot(snapshot)

@@ -29,7 +29,7 @@ from video_captioning.pipeline import (
     VideoTask,
 )
 from video_captioning.pipeline import pipeline as pipeline_module
-from video_captioning.pipeline.execution import gather_or_cancel
+from video_captioning.pipeline.execution import gather_or_cancel, wait_until_done
 from video_captioning.schemas import GenericAnalysis, parse_tasks
 from video_captioning.storage import DownloadCancelled, VideoStore
 
@@ -527,6 +527,8 @@ class ClosingClient:
         self.state.closing.set()
         await self.state.release.wait()
         self.state.closed += 1
+        if self.state.on_closed is not None:
+            self.state.on_closed()
         if self.state.error:
             raise RuntimeError("close failed")
 
@@ -536,8 +538,48 @@ class CloseState:
         self.created = 0
         self.closed = 0
         self.error = error
+        self.on_closed = None
         self.closing = asyncio.Event()
         self.release = asyncio.Event()
+
+
+class WaitUntilDoneTests(unittest.IsolatedAsyncioTestCase):
+    async def _waiting(self, future: asyncio.Future) -> asyncio.Task:
+        caller = asyncio.create_task(wait_until_done(future))
+        await asyncio.sleep(0)
+        return caller
+
+    async def test_caller_cancelled_in_the_turn_the_future_finishes_is_re_raised(self) -> None:
+        future = asyncio.get_running_loop().create_future()
+        caller = await self._waiting(future)
+        future.set_result("done")
+        caller.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
+
+    async def test_a_cancelled_future_alone_just_ends_the_wait(self) -> None:
+        future = asyncio.get_running_loop().create_future()
+        caller = await self._waiting(future)
+        future.cancel()
+        self.assertIsNone(await caller)
+        self.assertFalse(caller.cancelled())
+
+    async def test_repeated_cancellation_waits_for_the_future_then_raises_once(self) -> None:
+        future = asyncio.get_running_loop().create_future()
+        caller = await self._waiting(future)
+        for _ in range(3):
+            caller.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(caller.done())
+        future.set_exception(RuntimeError("job failed"))  # read by the caller, not raised
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
+
+    async def test_future_errors_are_retrieved_not_raised(self) -> None:
+        future = asyncio.get_running_loop().create_future()
+        caller = await self._waiting(future)
+        future.set_exception(RuntimeError("job failed"))
+        self.assertIsNone(await caller)
 
 
 class AcloseTests(unittest.IsolatedAsyncioTestCase):
@@ -594,6 +636,26 @@ class AcloseTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "close failed"):
                 await pipeline.aclose()
         self.assertEqual(state.closed, state.created)
+
+    async def test_cancel_scheduled_by_the_last_close_callback_is_not_lost(self) -> None:
+        for method in ("aclose", "__aexit__"):
+            with self.subTest(method=method):
+                state = CloseState()
+                state.release.set()
+                pipeline = await self._pipeline(state)
+                callers: list[asyncio.Task] = []
+
+                def cancel_caller_when_the_last_client_closed() -> None:
+                    if state.closed == state.created:
+                        asyncio.get_running_loop().call_soon(callers[0].cancel)
+
+                state.on_closed = cancel_caller_when_the_last_client_closed
+                args = (None, None, None) if method == "__aexit__" else ()
+                callers.append(asyncio.create_task(getattr(pipeline, method)(*args)))
+                with self.assertRaises(asyncio.CancelledError):
+                    await callers[0]
+                self.assertEqual(state.closed, state.created)
+                await pipeline.aclose()  # closed once: a later call returns normally
 
     async def test_aclose_waits_for_a_started_run(self) -> None:
         state = CloseState()

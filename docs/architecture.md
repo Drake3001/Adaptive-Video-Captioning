@@ -205,17 +205,34 @@ write_results(results, "output/results.json")
   rename, so it cannot overwrite a newer download of the same file. Once that
   check has passed the rename completes and the file is returned.
 - Videos are read from private snapshots. `VideoStore` publishes every video
-  as `{task_id}{ext}` and keeps it, but hands the pipeline a hidden
-  `.read-<random>{ext}` snapshot (a hard link, or a copy where links are not
-  supported) taken atomically with the publication, or at fetch time for an
-  existing local file. Another pipeline or process that downloads the same
-  task id into the same directory replaces only the published file, never a
-  snapshot being read; both passes of the adaptive sampler read the same
-  bytes. The snapshot is removed after its preprocessing job has ended, also
-  on failure or cancellation. Across processes this relies only on the
-  filesystem's atomic rename and hard links (or copies); a process that
-  crashes may leave `.read-*` files behind, which can be deleted. Directories
-  on network filesystems without atomic rename are not supported.
+  as `{task_id}{ext}` and keeps it, but hands the pipeline a snapshot whose
+  content cannot change while it is read; both passes of the adaptive
+  sampler read the same bytes, even if another pipeline or process publishes
+  the same task id into the same directory meanwhile. The snapshot is removed
+  after its preprocessing job has ended, also on failure or cancellation.
+  - Downloads: a hidden `.read-<random>{ext}` hard link to the checked
+    private temporary file, or a `0600` copy of it where hard links are not
+    supported, made before publishing. Cancellation and the deadline are
+    checked again under the publish lock right before the rename, so a slow
+    copy can never let a cancelled or expired download replace the existing
+    file; on failure the snapshot and the `.part` file are removed.
+  - Existing files (`download=False`; symlinks are followed, the snapshot is
+    never a link): a hard link in the video directory. If that is impossible
+    and the file lies on a read-only filesystem (e.g. a `:ro` mount), the
+    file's real path is read directly, with no copy, as nothing can change
+    it. Otherwise a `0600` copy is made, in a private temporary directory
+    when the video directory is not writable (e.g. mode `0555`). Reading
+    needs no write access and never creates the video directory.
+  - Hard links share the file's inode, so writers must replace video files
+    atomically (`rename`) and never modify them in place. Copies are only
+    made where links are impossible and cost the full file size in I/O and
+    space.
+  - New snapshot files are created exclusively, so an existing file is
+    never overwritten or deleted. Across processes this relies only on the
+    filesystem's atomic rename and hard links (or copies); a process that
+    crashes may leave `.read-*` files or `video-read-*` temporary
+    directories behind, which can be deleted. Network filesystems without
+    atomic rename are not supported.
 - Preprocessing runs in a process pool. A job that has started cannot be
   stopped: on cancellation it is awaited (a queued job is withdrawn) before
   its snapshot is released, and the pool is shut down in a thread, so the

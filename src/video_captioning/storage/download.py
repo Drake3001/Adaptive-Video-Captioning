@@ -21,7 +21,6 @@ it into place only after the whole body was read and checked. The rules:
 from __future__ import annotations
 
 import os
-import shutil
 import tempfile
 import threading
 import time
@@ -31,6 +30,8 @@ from urllib.parse import urlparse
 from urllib.request import urlopen
 
 import structlog
+
+from video_captioning.storage.snapshot import snapshot_of_private_file
 
 log = structlog.get_logger(__name__)
 
@@ -115,27 +116,6 @@ def _copy_body(
     return written
 
 
-def snapshot_file(source: Path, target: Path) -> None:
-    """Make ``target`` a private copy of ``source``'s current content.
-
-    A hard link when the filesystem allows it (no data is copied, and a later
-    replacement of ``source`` does not change ``target``), else a full copy.
-    ``target`` must not exist; a failed copy leaves no ``target`` behind.
-    """
-    try:
-        os.link(source, target)
-        return
-    except FileNotFoundError:
-        raise
-    except OSError:
-        pass
-    try:
-        shutil.copyfile(source, target)
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
-
-
 def download_video(
     url: str,
     videos_dir: str | Path,
@@ -157,11 +137,15 @@ def download_video(
     share the lock, a cancelled worker can never overwrite the file of a newer
     download that published in the meantime.
 
-    With ``snapshot``, that path is made a private copy of the checked body
-    (see :func:`snapshot_file`) right before the rename, under the same lock:
-    it holds exactly this download's bytes even if another download replaces
-    the published file at once. The caller owns and removes it; it is removed
-    here only if publishing fails.
+    With ``snapshot`` (a path that must not exist yet), that new file is made
+    to hold exactly this download's checked bytes before publishing: a hard
+    link to the private temporary file, or a ``0600`` copy where links are
+    unsupported (see :func:`~video_captioning.storage.snapshot.snapshot_of_private_file`).
+    It is taken outside the lock, so a slow copy does not delay other
+    publications; cancellation and the deadline are still checked under the
+    lock afterwards, right before the rename. The caller owns and removes the
+    snapshot; if publishing fails it is removed here, and only if this call
+    created it (an existing file at that path is never touched).
     """
     directory = Path(videos_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -172,23 +156,26 @@ def download_video(
     fd, temp_name = tempfile.mkstemp(dir=directory, prefix=TEMP_PREFIX, suffix=TEMP_SUFFIX)
     temp_path = Path(temp_name)
     published = False
+    snapshot_taken = False
     try:
         with os.fdopen(fd, "wb") as out:
             with urlopen(url, timeout=timeout_seconds) as response:
                 size = _copy_body(response, out, cancel=cancel, deadline=deadline)
             out.flush()
             os.fsync(out.fileno())
+        if snapshot is not None:
+            _check_cancel(cancel)
+            snapshot_of_private_file(temp_path, snapshot)
+            snapshot_taken = True
         with _PUBLISH_LOCK:
             _check_cancel(cancel)
             _check_deadline(deadline)
-            if snapshot is not None:
-                snapshot_file(temp_path, snapshot)
             os.replace(temp_path, output_path)
             published = True
     finally:
         if not published:
             temp_path.unlink(missing_ok=True)
-            if snapshot is not None:
+            if snapshot_taken:
                 snapshot.unlink(missing_ok=True)
 
     log.info("video_downloaded", path=str(output_path), size_bytes=size)

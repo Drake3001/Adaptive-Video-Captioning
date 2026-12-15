@@ -12,7 +12,7 @@ from video_captioning.models.caption_generation import async_generate_caption
 from video_captioning.models.client import AsyncModelClient
 from video_captioning.models.prompts import Prompt
 from video_captioning.models.response_parsing import parse_json_from_model_response
-from video_captioning.preprocessing.options import PreprocessOptions
+from video_captioning.preprocessing import PreprocessingConfig
 from video_captioning.schemas import CaptionResult, VideoResult, VideoTask, validate_analysis
 from video_captioning.workflow.errors import public_error
 from video_captioning.workflow.execution import ConcurrencyConfig, StageWorkers, run_ordered_tasks
@@ -29,6 +29,13 @@ class CaptionParams:
     timeout_seconds: float | None = None
 
 
+def unsupported_styles_result(task_id: str, styles: Sequence[str]) -> VideoResult:
+    """``failed`` result for a task none of whose styles has a caption client."""
+    return VideoResult.failure(
+        task_id, f"No caption client configured for styles: {', '.join(styles)}", styles
+    )
+
+
 async def run_workflow_task(
     task: VideoTask,
     *,
@@ -39,7 +46,7 @@ async def run_workflow_task(
     videos_dir: Path,
     styles: Sequence[str],
     workers: StageWorkers,
-    options: PreprocessOptions,
+    preprocessing: PreprocessingConfig,
     skip_download: bool = False,
 ) -> VideoResult:
     """Analyse one video and caption it in every requested style.
@@ -50,15 +57,13 @@ async def run_workflow_task(
     task_id = task.task_id
     unknown = {style for style in styles if style not in caption_clients}
     if len(unknown) == len(styles):
-        return VideoResult.failure(
-            task_id, f"No caption client configured for styles: {', '.join(styles)}", styles
-        )
+        return unsupported_styles_result(task_id, styles)
 
     t0 = time.perf_counter()
     video_path = await workers.download(task, videos_dir, skip_download)
     t1 = time.perf_counter()
 
-    preprocessed = await workers.preprocess(task_id, video_path, options)
+    preprocessed = await workers.preprocess(task_id, video_path, preprocessing)
     t2 = time.perf_counter()
 
     async with workers.inference_slots:
@@ -132,7 +137,7 @@ async def run_workflow_tasks(
     videos_dir: Path,
     styles_resolver: Callable[[VideoTask], list[str]],
     config: ConcurrencyConfig = ConcurrencyConfig(),
-    options: PreprocessOptions = PreprocessOptions(strategy="smart", max_frames=32),
+    preprocessing: PreprocessingConfig = PreprocessingConfig(),
     skip_download: bool = False,
     on_error: Callable[[VideoTask, Exception], VideoResult] | None = None,
 ) -> list[VideoResult]:
@@ -157,7 +162,7 @@ async def run_workflow_tasks(
             videos_dir=videos_dir,
             styles=styles_resolver(task),
             workers=workers,
-            options=options,
+            preprocessing=preprocessing,
             skip_download=skip_download,
         )
 

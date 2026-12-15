@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from video_captioning.preprocessing.options import UploadMode
+from video_captioning.preprocessing.config import UploadMode
 from video_captioning.schemas import VideoMetadata
 
 __all__ = [

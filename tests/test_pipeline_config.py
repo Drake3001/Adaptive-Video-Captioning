@@ -9,19 +9,28 @@ from unittest.mock import patch
 from video_captioning.config import ConfigError, PipelineConfig
 from video_captioning.models.config import ModelConfigError, load_model_config
 from video_captioning.models.settings import ModelSettings
-from video_captioning.preprocessing.options import PreprocessOptions
+from video_captioning.preprocessing import (
+    EncodingConfig,
+    PreprocessingConfig,
+    PruningConfig,
+    ReadingConfig,
+    SamplingConfig,
+)
 
 FULL_YAML = """
 preprocessing:
-  strategy: naive
+  reading:
+    max_dim: 384
   sampling:
+    method: uniform
     fps: 2.0
     max_frames: 16
     context_frames: 2
-    prune_threshold: 8.0
+    seed: 7
+  pruning:
+    threshold: 8.0
   encoding:
     upload_mode: frames
-    max_dim: 384
     grid_cols: 2
     grid_rows: 3
 inference:
@@ -62,10 +71,14 @@ class PipelineConfigTests(unittest.TestCase):
             cfg = PipelineConfig.from_yaml(_write(tmpdir, FULL_YAML))
 
         self.assertEqual(
-            cfg.preprocess_options,
-            PreprocessOptions(
-                strategy="naive", upload_mode="frames", context_frames=2, fps=2.0, max_dim=384,
-                prune_threshold=8.0, grid_cols=2, grid_rows=3, max_frames=16,
+            cfg.preprocessing,
+            PreprocessingConfig(
+                reading=ReadingConfig(max_dim=384),
+                sampling=SamplingConfig(
+                    method="uniform", fps=2.0, max_frames=16, context_frames=2, seed=7
+                ),
+                pruning=PruningConfig(threshold=8.0),
+                encoding=EncodingConfig(upload_mode="frames", grid_cols=2, grid_rows=3),
             ),
         )
         analysis = cfg.inference.analysis
@@ -107,7 +120,7 @@ class PipelineConfigTests(unittest.TestCase):
         self.assertEqual(empty, PipelineConfig())
         self.assertEqual(partial.preprocessing.sampling.fps, 0.5)
         self.assertEqual(partial.preprocessing.encoding, PipelineConfig().preprocessing.encoding)
-        self.assertEqual(partial.preprocessing.strategy, "smart")
+        self.assertEqual(partial.preprocessing.sampling.method, "adaptive")
         self.assertEqual(partial.inference.analysis.prompt, "detailed_chronological")
         self.assertIsNone(partial.inference.captions.configured_styles())
         self.assertIsNone(partial.inference.analysis.provider)
@@ -115,7 +128,14 @@ class PipelineConfigTests(unittest.TestCase):
     def test_invalid_values_are_rejected_with_their_location(self) -> None:
         cases = {
             "preprocessing:\n  encoding:\n    upload_mode: video\n": "preprocessing.encoding.upload_mode",
-            "preprocessing:\n  strategy: fancy\n": "preprocessing.strategy",
+            "preprocessing:\n  sampling:\n    method: fancy\n": "preprocessing.sampling.method",
+            "preprocessing:\n  strategy: smart\n": "strategy -> sampling.method",
+            "preprocessing:\n  encoding:\n    max_dim: 384\n": "encoding.max_dim -> reading.max_dim",
+            "preprocessing:\n  sampling:\n    prune_threshold: 5\n": "pruning.threshold",
+            "preprocessing:\n  sampling:\n    fps: .inf\n": "preprocessing.sampling.fps",
+            "preprocessing:\n  pruning:\n    threshold: .nan\n": "preprocessing.pruning.threshold",
+            "preprocessing:\n  reading:\n    max_dim: 8\n": "preprocessing.reading.max_dim",
+            "inference:\n  captions:\n    timeout_seconds: .inf\n": "inference.captions.timeout_seconds",
             "preprocessing:\n  sampling:\n    fps: 0\n": "preprocessing.sampling.fps",
             "preprocessing:\n  sampling:\n    max_frames: 0\n": "preprocessing.sampling.max_frames",
             "preprocessing:\n  encoding:\n    grid_cols: 0\n": "preprocessing.encoding.grid_cols",

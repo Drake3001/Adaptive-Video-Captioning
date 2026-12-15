@@ -1,15 +1,64 @@
+"""VideoProcessor with injected fake readers: sampling, pruning and encoding."""
+
 import base64
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
 
-from video_captioning.preprocessing.api import preprocess
-from video_captioning.preprocessing.options import PreprocessOptions
-from video_captioning.preprocessing.types import Frame, PreprocessingError, VideoMetadata
+from video_captioning.preprocessing import (
+    AdaptiveSampler,
+    PreprocessingConfig,
+    PreprocessingError,
+    UniformSampler,
+    VideoMetadata,
+    VideoProcessor,
+)
+
+
+def _image(level: int) -> np.ndarray:
+    return np.full((8, 16, 3), level, dtype=np.uint8)
+
+
+class FakeOpenCVReader:
+    """Serves ``images`` as a video; records seek targets."""
+
+    def __init__(self, metadata: VideoMetadata, images: list[np.ndarray]) -> None:
+        self.metadata = metadata
+        self.images = images
+        self.seeks: list[list[int]] = []
+
+    def probe(self, path: Path) -> VideoMetadata:
+        return self.metadata
+
+    def iter_frames(self, path: Path, *, max_dim: int, step: int = 1) -> Iterator[tuple[int, np.ndarray]]:
+        for index in range(0, len(self.images), step):
+            yield index, self.images[index]
+
+    def read_at(self, path: Path, indices: list[int], *, max_dim: int) -> Iterator[tuple[int, np.ndarray]]:
+        self.seeks.append(list(indices))
+        for index in indices:
+            yield index, self.images[index]
+
+
+class FakeFFmpegReader:
+    def __init__(self, metadata: VideoMetadata, images: list[np.ndarray]) -> None:
+        self.metadata = metadata
+        self.images = images
+
+    def probe(self, path: Path) -> VideoMetadata:
+        return self.metadata
+
+    def iter_frames(self, path: Path, *, max_dim: int, metadata: VideoMetadata | None = None):
+        yield from self.images
+
+
+def _config(**sections: dict) -> PreprocessingConfig:
+    return PreprocessingConfig.model_validate(sections)
 
 
 class PreprocessingStrategyTests(unittest.TestCase):
@@ -17,11 +66,9 @@ class PreprocessingStrategyTests(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.video = Path(directory) / "sample.mp4"
         self.video.touch()
-        self.metadata = VideoMetadata(path=str(self.video), duration_sec=10.0, fps=4.0, frame_count=40, width=16, height=8)
-
-    @staticmethod
-    def _image(level: int) -> np.ndarray:
-        return np.full((8, 16, 3), level, dtype=np.uint8)
+        self.metadata = VideoMetadata(
+            path=str(self.video), duration_sec=10.0, fps=4.0, frame_count=40, width=16, height=8
+        )
 
     def _assert_image_size(self, image: str, *, width: int, height: int) -> None:
         decoded = cv2.imdecode(
@@ -31,24 +78,35 @@ class PreprocessingStrategyTests(unittest.TestCase):
         self.assertIsNotNone(decoded)
         self.assertEqual(decoded.shape, (height, width, 3))
 
-    def test_naive_prunes_duplicates_and_encodes_both_upload_modes(self) -> None:
+    def _adaptive(self, important: set[int], *, count: int = 40, **sections: dict):
+        detector = Mock()
+        detector.process_frame.side_effect = [(i in important, float(i)) for i in range(count)]
+        sampler = AdaptiveSampler(
+            FakeFFmpegReader(self.metadata, [_image(i) for i in range(count)]),
+            detector_factory=lambda: detector,
+        )
+        return VideoProcessor(_config(**sections), adaptive_sampler=sampler)
+
+    def test_uniform_seeks_prunes_duplicates_and_encodes_both_upload_modes(self) -> None:
+        images = [_image(0)] * 4 + [_image(0)] * 4 + [_image(255)] * 32
         for mode in ("grid", "frames"):
-            with self.subTest(mode=mode), patch(
-                "video_captioning.preprocessing.strategies.naive.sample_and_downscale",
-                return_value=(
-                    self.metadata,
-                    [Frame(i, float(i), self._image(level)) for i, level in enumerate((0, 0, 255))],
-                ),
-            ) as sample:
-                options = PreprocessOptions(strategy="naive", upload_mode=mode, grid_cols=3, grid_rows=1)
-                result = preprocess("naive", self.video, options=options)
-                sample.assert_called_once_with(self.video, fps=1.0, max_dim=512, max_frames=240)
+            with self.subTest(mode=mode):
+                reader = FakeOpenCVReader(self.metadata, images)
+                processor = VideoProcessor(
+                    _config(
+                        sampling={"method": "uniform", "max_frames": 3},
+                        encoding={"upload_mode": mode, "grid_cols": 3, "grid_rows": 1},
+                    ),
+                    uniform_sampler=UniformSampler(reader),
+                )
+                result = processor.process(self.video)
+
+                self.assertEqual(reader.seeks, [[0, 4, 8]])  # 4 fps -> 1 fps, capped at 3
                 self.assertEqual((result.sampled_count, result.post_pruned_count), (3, 2))
                 self.assertEqual(result.frame_timestamps, [0.0, 2.0])
                 self.assertEqual(result.upload_mode, mode)
                 if mode == "grid":
                     self.assertEqual(result.frames_b64, [])
-                    self.assertEqual(len(result.grids_b64), 1)
                     self.assertEqual(result.grids_meta, [{
                         "frame_count": 2, "cols": 3, "rows": 1,
                         "empty_cells": 1, "width_px": 48, "height_px": 8,
@@ -59,59 +117,79 @@ class PreprocessingStrategyTests(unittest.TestCase):
                     self.assertEqual(len(result.frames_b64), 2)
                     self._assert_image_size(result.frames_b64[0], width=16, height=8)
 
-    def _stub_smart_decoder(self, important_indices: set[int], *, count: int = 40) -> None:
-        module = "video_captioning.preprocessing.strategies.smart"
-        self.enterContext(patch(f"{module}.probe_metadata", return_value=self.metadata))
-        self.enterContext(patch(
-            f"{module}.iter_frames",
-            return_value=[self._image(i) for i in range(count)],
-        ))
-        detector = self.enterContext(patch(f"{module}.DetectorState"))
-        detector.return_value.process_frame.side_effect = [
-            (i in important_indices, float(i)) for i in range(count)
-        ]
-
-    def test_smart_grid_uses_padding_and_preserves_chronology(self) -> None:
-        self._stub_smart_decoder({5})
-        options = PreprocessOptions(
-            strategy="smart", context_frames=0, max_frames=24, grid_cols=4, grid_rows=2
+    def test_uniform_decodes_sequentially_when_frame_count_is_unknown(self) -> None:
+        metadata = self.metadata.model_copy(update={"frame_count": 0})
+        reader = FakeOpenCVReader(metadata, [_image(i * 20) for i in range(12)])
+        processor = VideoProcessor(
+            _config(sampling={"method": "uniform", "max_frames": 2}, pruning={"threshold": 0}),
+            uniform_sampler=UniformSampler(reader),
         )
-        result = preprocess("grid", self.video, options=options)
+        result = processor.process(self.video)
+        self.assertEqual(reader.seeks, [])
+        self.assertEqual(result.frame_timestamps, [0.0, 1.0])
+
+    def test_adaptive_grid_uses_padding_and_preserves_chronology(self) -> None:
+        processor = self._adaptive(
+            {5},
+            sampling={"context_frames": 0, "max_frames": 24},
+            encoding={"grid_cols": 4, "grid_rows": 2},
+        )
+        result = processor.process(self.video)
         self.assertEqual(result.frame_timestamps, [i / 4 for i in range(21)])
-        self.assertEqual(result.sampled_count, 21)
-        self.assertEqual(result.post_pruned_count, 21)
+        self.assertEqual((result.sampled_count, result.post_pruned_count), (21, 21))
         self.assertEqual([meta["frame_count"] for meta in result.grids_meta], [8, 8, 5])
-        self.assertEqual(len(result.grids_b64), len(result.grids_meta))
         self.assertEqual(result.frames_b64, [])
         self._assert_image_size(result.grids_b64[-1], width=64, height=16)
 
-    def test_smart_frames_support_no_frame_cap(self) -> None:
-        self._stub_smart_decoder({0}, count=20)
-        options = PreprocessOptions(
-            strategy="smart", upload_mode="frames", context_frames=0, max_frames=None
+    def test_adaptive_frames_support_no_frame_cap(self) -> None:
+        processor = self._adaptive(
+            {0}, count=20,
+            sampling={"context_frames": 0, "max_frames": None},
+            encoding={"upload_mode": "frames"},
         )
-        result = preprocess("frames", self.video, options=options)
+        result = processor.process(self.video)
         self.assertEqual(result.frame_timestamps, [i / 4 for i in range(16)])
         self.assertEqual(result.metadata.frame_count, 20)
-        self.assertEqual(result.grids_b64, [])
         self.assertEqual(len(result.frames_b64), 16)
         self._assert_image_size(result.frames_b64[-1], width=16, height=8)
 
-    def test_smart_selection_respects_the_cap_when_context_exceeds_it(self) -> None:
-        self._stub_smart_decoder({0})
-        with patch("video_captioning.preprocessing.strategies.smart.random.random", return_value=0):
-            options = PreprocessOptions(
-                strategy="smart", upload_mode="frames", context_frames=4, max_frames=2
-            )
-            result = preprocess("frames", self.video, options=options)
+    def test_adaptive_selection_respects_the_cap_when_context_exceeds_it(self) -> None:
+        processor = self._adaptive(
+            {0}, sampling={"context_frames": 4, "max_frames": 2, "seed": 1},
+            encoding={"upload_mode": "frames"},
+        )
+        result = processor.process(self.video)
         self.assertEqual(len(result.frames_b64), 2)
         self.assertEqual(result.frame_timestamps, sorted(result.frame_timestamps))
 
-    def test_both_strategies_report_missing_local_file(self) -> None:
-        for strategy in ("naive", "smart"):
-            with self.subTest(strategy=strategy), self.assertRaisesRegex(
+    def test_adaptive_selection_is_reproducible_with_a_seed(self) -> None:
+        def run(seed: int) -> list[float]:
+            processor = self._adaptive(
+                {3, 20, 35}, sampling={"context_frames": 2, "max_frames": 10, "seed": seed},
+            )
+            return processor.process(self.video).frame_timestamps
+
+        self.assertEqual(run(7), run(7))
+        self.assertEqual(len(run(7)), 10)
+
+    def test_both_methods_report_missing_local_file(self) -> None:
+        for method in ("uniform", "adaptive"):
+            with self.subTest(method=method), self.assertRaisesRegex(
                 PreprocessingError, "Video file not found"
             ):
-                preprocess("missing", self.video.with_suffix(".missing"), options=PreprocessOptions(
-                    strategy=strategy
-                ))
+                VideoProcessor(_config(sampling={"method": method})).process(
+                    self.video.with_suffix(".missing")
+                )
+
+    def test_unexpected_reader_errors_become_preprocessing_errors(self) -> None:
+        reader = Mock()
+        reader.probe.side_effect = cv2.error("decoder exploded at https://x.test/?sig=1")
+        processor = VideoProcessor(
+            _config(sampling={"method": "uniform"}), uniform_sampler=UniformSampler(reader)
+        )
+        with self.assertRaisesRegex(PreprocessingError, r"^error while preprocessing sample\.mp4$"):
+            processor.process(self.video)
+
+
+if __name__ == "__main__":
+    unittest.main()

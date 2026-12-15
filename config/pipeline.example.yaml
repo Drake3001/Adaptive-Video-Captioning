@@ -9,8 +9,10 @@
 # Validating this file needs no API keys.
 
 preprocessing:
-  strategy: smart                  # smart (FFmpeg, change-based) | naive (OpenCV, fixed rate)
+  reading:
+    max_dim: 512                   # longest frame side after decoding
   sampling:
+    method: adaptive               # adaptive (FFmpeg, change-based) | uniform (OpenCV, fixed rate)
     max_frames: 32                 # cap on selected frames; null disables
   encoding:
     upload_mode: grid              # grid (contact sheets) | frames (individual JPEGs)

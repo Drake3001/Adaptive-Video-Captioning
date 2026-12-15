@@ -9,11 +9,11 @@ flowchart TD
     YAML["Pipeline YAML"] --> CLI["CLI: load settings and tasks"]
     TASKS["Tasks JSON"] --> CLI
     CLI --> VIDEO["Resolve video: download or use a local file"]
-    VIDEO --> STRATEGY{"Preprocessing strategy"}
-    STRATEGY -->|naive| NAIVE["OpenCV sampling and duplicate pruning"]
-    STRATEGY -->|smart| SMART["FFmpeg decoding and change-based selection"]
-    NAIVE --> IMAGES["JPEG grids or frames + metadata"]
-    SMART --> IMAGES
+    VIDEO --> METHOD{"sampling.method"}
+    METHOD -->|uniform| UNIFORM["OpenCV reader: fixed-rate sampling, then pruning"]
+    METHOD -->|adaptive| ADAPTIVE["FFmpeg reader: change-based selection"]
+    UNIFORM --> IMAGES["Encoding: JPEG grids or frames + metadata"]
+    ADAPTIVE --> IMAGES
     PROMPTS["Packaged Markdown prompts"] --> VLM["VLM: structured visual analysis"]
     IMAGES --> VLM
     VLM --> PARSE["Parse and validate analysis JSON (per-prompt schema)"]
@@ -33,15 +33,17 @@ All implementation code is in `src/video_captioning/`.
 |--------|----------------|
 | `cli.py`, `__main__.py` | Entry points, local/container path precedence, reading tasks and writing results |
 | `schemas/` | Pydantic contracts at the boundaries: `VideoTask`, `VideoMetadata`, per-prompt analysis models, `VideoResult`/`CaptionResult`; depends only on pydantic |
-| `config/` | Typed YAML (`PipelineConfig`: `preprocessing.sampling/encoding`, `inference.analysis/captions` with per-style overrides, `execution`), validation and config-file resolution; no paths, no secrets |
+| `config/` | Typed YAML (`PipelineConfig`: `preprocessing` (the preprocessing package's `PreprocessingConfig`), `inference.analysis/captions` with per-style overrides, `execution`), validation and config-file resolution; no paths, no secrets |
 | `models/settings.py` | `ModelSettings` (pydantic-settings): provider keys as `SecretStr` and client fallbacks from the environment / `credentials/.env` |
 | `workflow/errors.py` | Converts exceptions into short, redacted `Category: detail` messages for results, reports and logs |
 | `io/` | JSON input and output, video download and local lookup, report viewer and optional Drive upload |
-| `preprocessing/` | Typed options and result, selection of `naive` or `smart`, shared image encoding |
-| `preprocessing/strategies/` | Fixed-rate OpenCV sampling with mean absolute-difference pruning, or FFmpeg decoding with visual-change scoring and context frames |
+| `preprocessing/` | Public API: `PreprocessingConfig` (`reading`, `sampling`, `pruning`, `encoding`), `VideoProcessor(config).process(path)` and the picklable `process_video`; needs no API keys |
+| `preprocessing/readers/` | `OpenCVReader` (seek or sequential decoding) and `FFmpegReader` (streaming pipe, ffprobe metadata); both scale frames to `reading.max_dim` |
+| `preprocessing/sampling/` | `UniformSampler` (fixed rate) and `AdaptiveSampler` (visual-change detector, padding, context frames, optional seed) |
+| `preprocessing/pruning.py`, `preprocessing/encoding.py` | Mean absolute-difference pruning (uniform only); shared JPEG grid/frame encoding |
 | `models/` | OpenRouter/Fireworks clients, request construction, analysis JSON parsing and caption generation |
 | `models/prompts/` | Packaged Markdown prompts and resource loading independent of working directory |
-| `workflow/` | Pipeline setup, task orchestration, execution limits and per-task fallback |
+| `workflow/` | Pipeline setup, task orchestration, execution limits and per-task fallback; model clients are created only for the known styles the tasks request |
 | `benchmarks/` | Separate preprocessing and preprocessing-plus-VLM commands; independent of the caption workflow's YAML |
 
 ## Data flow
@@ -51,9 +53,10 @@ All implementation code is in `src/video_captioning/`.
    become `failed` results in place and are never downloaded. The video is downloaded or resolved to
    an existing file in `videos_dir`. Its local name is the task ID plus the
    lowercased URL path extension, or `.mp4` if no extension is present.
-2. `naive` samples at a target rate and prunes visually similar frames.
-   `smart` decodes with FFmpeg, selects frames near changes and samples
-   background context. Its selection can vary between runs. Both strategies
+2. `uniform` sampling reads frames at a target rate with OpenCV and prunes
+   visually similar frames. `adaptive` sampling streams frames from FFmpeg,
+   selects frames near changes and samples background context; its selection
+   varies between runs unless `sampling.seed` is set. Both methods
    return chronological timestamps, video metadata, and either base64 JPEG
    grids with grid metadata or one base64 JPEG per selected frame.
 3. The workflow sends grids with layout metadata or individual frames with

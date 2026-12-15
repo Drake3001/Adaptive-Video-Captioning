@@ -6,15 +6,19 @@ from video_captioning.config.pipeline import (
     AnalysisConfig,
     CaptionsConfig,
     ConfigError,
-    EncodingConfig,
     InferenceConfig,
     ModelStageConfig,
     PipelineConfig,
-    PreprocessingConfig,
-    SamplingConfig,
     StyleOverride,
     load_pipeline_config,
     resolve_config_path,
+)
+from video_captioning.preprocessing.config import (
+    EncodingConfig,
+    PreprocessingConfig,
+    PruningConfig,
+    ReadingConfig,
+    SamplingConfig,
 )
 from video_captioning.workflow.execution import ConcurrencyConfig
 
@@ -30,6 +34,8 @@ __all__ = [
     "ModelStageConfig",
     "PipelineConfig",
     "PreprocessingConfig",
+    "PruningConfig",
+    "ReadingConfig",
     "SamplingConfig",
     "StyleOverride",
     "load_pipeline_config",

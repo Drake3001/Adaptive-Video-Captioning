@@ -11,16 +11,14 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from video_captioning.io.download import resolve_video_path
-from video_captioning.preprocessing.api import preprocess
-from video_captioning.preprocessing.options import PreprocessOptions
-from video_captioning.preprocessing.types import PreprocessedVideo
+from video_captioning.preprocessing import PreprocessedVideo, PreprocessingConfig, process_video
 from video_captioning.schemas import VideoTask
 
 
 class ConcurrencyConfig(BaseModel):
     """Stage limits; ``max_preprocess_workers=None`` uses min(tasks, CPU count)."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     max_download_workers: int = Field(2, ge=1)
     max_preprocess_workers: int | None = Field(None, ge=1)
@@ -41,10 +39,10 @@ class StageWorkers:
             return await asyncio.to_thread(resolve_video_path, task, videos_dir, skip_download)
 
     async def preprocess(
-        self, task_id: str, video_path: Path, options: PreprocessOptions
+        self, task_id: str, video_path: Path, config: PreprocessingConfig
     ) -> PreprocessedVideo:
         return await asyncio.get_running_loop().run_in_executor(
-            self.process_pool, partial(preprocess, task_id, video_path, options=options)
+            self.process_pool, partial(process_video, video_path, config, task_id=task_id)
         )
 
 

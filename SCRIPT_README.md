@@ -12,7 +12,7 @@ uv sync --frozen
 
 ## `bench-preprocessing` (alias: `bench`)
 
-**Purpose:** Benchmark `naive` preprocessing (OpenCV sampling, duplicate
+**Purpose:** Benchmark `uniform` preprocessing (OpenCV sampling, duplicate
 pruning and grid encoding). Processes videos sequentially and makes no model
 calls. Downloads default to `{task_id}.mp4` when the URL has no file extension.
 
@@ -67,14 +67,16 @@ It accepts the input, output, frame and repeat arguments listed for
 | `--prompt` | all analysis prompts | Limit the run to one named prompt |
 | `--include_responses` | `False` | Include full model responses in the JSON report |
 | `--temperature`, `--max_tokens`, `--timeout_seconds` | model defaults | Override model settings |
-| `--sequential` | `False` | Use sequential execution and `naive` preprocessing |
+| `--sequential` | `False` | Use sequential execution and `uniform` preprocessing |
 | `--max_download_workers` | `2` | Download limit in parallel mode |
 | `--max_preprocess_workers` | automatic | Preprocessing process count in parallel mode |
 | `--max_inference_workers` | `3` | Concurrent VLM requests in parallel mode |
 
-Parallel mode uses `smart` preprocessing, so `--fps` and `--prune_threshold`
+Parallel mode uses `adaptive` preprocessing, so `--fps` and `--prune_threshold`
 are accepted but only affect sequential mode. A parallel versus sequential
-comparison therefore also changes the frame-selection strategy.
+comparison therefore also changes the sampling method.
+
+Reports identify tasks by `task_id` only; video URLs are not written.
 
 Reports are written to `output/vlm_output/bench_YYYYMMDD_HHMMSS.json` by default.
 They include per-task timings, input counts, prompt-level response previews and
@@ -201,25 +203,26 @@ current directory. API keys come from the environment or `credentials/.env`.
 
 ## `python -m video_captioning.preprocessing`
 
-**Purpose:** Run the full preprocessing pipeline once for a single task — sample+downscale, prune, and build in-memory base64 grids.
+**Purpose:** Preprocess one local video (read, sample, prune for `uniform`,
+encode) and print a summary. Needs no API keys; `adaptive` needs `ffmpeg`.
 
 **Usage:**
 
 ```bash
-uv run python -m video_captioning.preprocessing v1 videos/v1.mp4
+uv run python -m video_captioning.preprocessing videos/v1.mp4 [uniform|adaptive] [grid|frames]
 ```
 
 **Arguments:**
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `task_id` | yes | Task identifier |
 | `video_path` | yes | Path to the local video file |
+| method | no | `adaptive` (default) or `uniform` |
+| upload mode | no | `grid` (default) or `frames` |
 
 The command prints a summary; it does not write the encoded images. From
-Python, use `video_captioning.preprocessing.api.preprocess()` to get the
-images and metadata. The old `python -m preprocessing.preprocessing` launcher
-still works from the editable checkout.
+Python, use `VideoProcessor(PreprocessingConfig(...)).process(path)` from
+`video_captioning.preprocessing` to get the images and metadata.
 
 ---
 

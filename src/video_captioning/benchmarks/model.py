@@ -25,21 +25,21 @@ import structlog
 from video_captioning.io.api import configure_logging, load_input
 from video_captioning.schemas import VideoTask, require_valid_tasks
 from video_captioning.workflow.errors import public_error
+from video_captioning.benchmarks.preprocessing import benchmark_preprocessing_config
 from video_captioning.io.download import resolve_video_path
 from video_captioning.models.api import create_async_model_client, create_model_client
 from video_captioning.models.client import AsyncModelClient, ModelClient
 from video_captioning.models.config import ModelConfig
 from video_captioning.models.prompts import Prompt, load_prompts
 from video_captioning.models.types import ModelRequestError
-from video_captioning.preprocessing.api import preprocess
-from video_captioning.preprocessing.options import (
+from video_captioning.preprocessing import PreprocessingConfig, VideoProcessor
+from video_captioning.preprocessing.config import (
     DEFAULT_GRID_COLS,
     DEFAULT_GRID_ROWS,
     DEFAULT_MAX_DIM,
     DEFAULT_MAX_FRAMES,
     DEFAULT_PRUNE_THRESHOLD,
     DEFAULT_TARGET_FPS,
-    PreprocessOptions,
 )
 from video_captioning.preprocessing.types import PreprocessingError
 from video_captioning.workflow.execution import ConcurrencyConfig, StageWorkers, run_ordered_tasks
@@ -147,18 +147,16 @@ def process_task(
     video_path = resolve_video_path(task, videos_dir, skip_download)
     t1 = time.perf_counter()
 
-    preprocessed = preprocess(
-        task_id,
-        video_path,
-        options=PreprocessOptions(
-            fps=fps,
-            max_dim=max_dim,
-            prune_threshold=prune_threshold,
-            grid_cols=grid_cols,
-            grid_rows=grid_rows,
-            max_frames=max_frames,
-        ),
+    config = benchmark_preprocessing_config(
+        "uniform",
+        fps=fps,
+        max_dim=max_dim,
+        prune_threshold=prune_threshold,
+        grid_cols=grid_cols,
+        grid_rows=grid_rows,
+        max_frames=max_frames,
     )
+    preprocessed = VideoProcessor(config).process(video_path, task_id=task_id)
     t2 = time.perf_counter()
 
     grids_b64 = preprocessed.grids_b64
@@ -220,7 +218,6 @@ def process_task(
     meta = preprocessed.metadata
     return {
         "task_id": task_id,
-        "video_url": task.video_url,
         "video_path": str(video_path),
         "metadata": {
             "duration_sec": meta.duration_sec,
@@ -254,7 +251,6 @@ def _handle_bench_task_error(task: VideoTask, error: Exception, model_config: Mo
     log.error("model_task_failed", task_id=task_id, error=public_error(error))
     return {
         "task_id": task_id,
-        "video_url": task.video_url,
         "model": _model_info(model_config),
         "status": "failed",
         "error": public_error(error),
@@ -293,7 +289,7 @@ async def run_model_benchmark_task(
     prompts: list[Prompt],
     include_responses: bool,
     workers: StageWorkers,
-    options: PreprocessOptions,
+    preprocessing: PreprocessingConfig,
 ) -> dict:
     task_id = task.task_id
     t0 = time.perf_counter()
@@ -301,7 +297,7 @@ async def run_model_benchmark_task(
     video_path = await workers.download(task, videos_dir, skip_download)
     t1 = time.perf_counter()
 
-    preprocessed = await workers.preprocess(task_id, video_path, options)
+    preprocessed = await workers.preprocess(task_id, video_path, preprocessing)
     t2 = time.perf_counter()
 
     grids_b64 = preprocessed.grids_b64
@@ -352,7 +348,6 @@ async def run_model_benchmark_task(
 
     return {
         "task_id": task_id,
-        "video_url": task.video_url,
         "video_path": str(video_path),
         "metadata": {
             "duration_sec": meta.duration_sec,
@@ -389,7 +384,7 @@ async def run_model_benchmark_tasks(
     skip_download: bool,
     prompts: list[Prompt],
     include_responses: bool,
-    options: PreprocessOptions,
+    preprocessing: PreprocessingConfig,
     concurrency: ConcurrencyConfig = ConcurrencyConfig(),
     on_error: Callable[[VideoTask, Exception], dict] | None = None,
 ) -> list[dict]:
@@ -402,7 +397,7 @@ async def run_model_benchmark_tasks(
             prompts=prompts,
             include_responses=include_responses,
             workers=workers,
-            options=options,
+            preprocessing=preprocessing,
         )
 
     return await run_ordered_tasks(tasks, concurrency, run_one, on_error)
@@ -415,7 +410,7 @@ async def _run_parallel_benchmark(
     skip_download: bool,
     prompts: list[Prompt],
     include_responses: bool,
-    options: PreprocessOptions,
+    preprocessing: PreprocessingConfig,
     concurrency: ConcurrencyConfig,
     model_config: ModelConfig,
 ) -> list[dict]:
@@ -439,7 +434,7 @@ async def _run_parallel_benchmark(
         skip_download=skip_download,
         prompts=prompts,
         include_responses=include_responses,
-        options=options,
+        preprocessing=preprocessing,
         concurrency=concurrency,
         on_error=on_error,
     )
@@ -483,10 +478,9 @@ def main(
         max_preprocess_workers=max_preprocess_workers,
         max_inference_workers=max_inference_workers,
     )
-    # The parallel benchmark has historically used smart rather than naive sampling.
-    options = PreprocessOptions(
-        strategy="smart",
-        context_frames=4,
+    # The parallel benchmark has historically used adaptive rather than uniform sampling.
+    preprocessing = benchmark_preprocessing_config(
+        "adaptive",
         max_dim=max_dim,
         grid_cols=grid_cols,
         grid_rows=grid_rows,
@@ -569,7 +563,7 @@ def main(
                     skip_download=skip_download,
                     prompts=prompts,
                     include_responses=include_responses,
-                    options=options,
+                    preprocessing=preprocessing,
                     concurrency=concurrency,
                     model_config=sync_model_client.config,
                 )

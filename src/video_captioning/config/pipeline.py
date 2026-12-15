@@ -10,7 +10,7 @@ a config therefore needs neither files besides the YAML nor API keys.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Self
 
 import yaml
 from pydantic import (
@@ -26,16 +26,7 @@ from pydantic import (
 from video_captioning.models.caption_generation import list_caption_styles
 from video_captioning.models.config import DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT_SECONDS, SUPPORTED_PROVIDERS
 from video_captioning.models.prompts import list_prompt_names
-from video_captioning.preprocessing.options import (
-    DEFAULT_CONTEXT_FRAMES,
-    DEFAULT_GRID_COLS,
-    DEFAULT_GRID_ROWS,
-    DEFAULT_MAX_DIM,
-    DEFAULT_MAX_FRAMES,
-    DEFAULT_PRUNE_THRESHOLD,
-    DEFAULT_TARGET_FPS,
-    PreprocessOptions,
-)
+from video_captioning.preprocessing.config import PreprocessingConfig
 from video_captioning.workflow.execution import ConcurrencyConfig
 
 CONTAINER_CONFIG_PATH = Path("/config/pipeline.yaml")
@@ -47,56 +38,7 @@ class ConfigError(ValueError):
 
 
 class _Section(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-
-# -- preprocessing -------------------------------------------------------------
-
-
-class SamplingConfig(_Section):
-    """Which frames are taken from the video."""
-
-    fps: float = Field(DEFAULT_TARGET_FPS, gt=0, description="naive: target sampling rate")
-    max_frames: int | None = Field(
-        DEFAULT_MAX_FRAMES,
-        ge=1,
-        description="naive: cap before pruning; smart: cap on selected frames; null disables",
-    )
-    context_frames: int = Field(
-        DEFAULT_CONTEXT_FRAMES, ge=0, description="smart: background context frames to keep"
-    )
-    prune_threshold: float = Field(
-        DEFAULT_PRUNE_THRESHOLD, ge=0, description="naive: mean abs-diff pruning threshold"
-    )
-
-
-class EncodingConfig(_Section):
-    """How selected frames are encoded for the VLM."""
-
-    upload_mode: Literal["grid", "frames"] = "grid"
-    max_dim: int = Field(DEFAULT_MAX_DIM, ge=16, description="longest edge of each frame, px")
-    grid_cols: int = Field(DEFAULT_GRID_COLS, ge=1)
-    grid_rows: int = Field(DEFAULT_GRID_ROWS, ge=1)
-
-
-class PreprocessingConfig(_Section):
-    strategy: Literal["naive", "smart"] = "smart"
-    sampling: SamplingConfig = SamplingConfig()
-    encoding: EncodingConfig = EncodingConfig()
-
-    def to_options(self) -> PreprocessOptions:
-        """Flatten into the options consumed by the preprocessing strategies."""
-        return PreprocessOptions(
-            strategy=self.strategy,
-            upload_mode=self.encoding.upload_mode,
-            context_frames=self.sampling.context_frames,
-            fps=self.sampling.fps,
-            max_dim=self.encoding.max_dim,
-            prune_threshold=self.sampling.prune_threshold,
-            grid_cols=self.encoding.grid_cols,
-            grid_rows=self.encoding.grid_rows,
-            max_frames=self.sampling.max_frames,
-        )
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
 
 # -- inference -----------------------------------------------------------------
@@ -249,10 +191,6 @@ class PipelineConfig(_Section):
                 for item in error.errors(include_url=False)
             )
             raise ConfigError(f"Invalid pipeline config ({source}): {details}") from error
-
-    @property
-    def preprocess_options(self) -> PreprocessOptions:
-        return self.preprocessing.to_options()
 
 
 def resolve_config_path(path: Path | None, project_root: Path) -> Path:

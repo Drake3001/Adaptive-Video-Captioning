@@ -67,6 +67,34 @@ class PublicErrorTests(unittest.TestCase):
         self.assertIn("https://h.test/…", text)
 
 
+class RedactUrlTests(unittest.TestCase):
+    def test_userinfo_is_removed_from_urls(self) -> None:
+        cases = {
+            "https://user:EXAMPLE@host.test/video?sig=example": "https://host.test/…",
+            "see HTTPS://u:p@host.test:8443/a b": "see HTTPS://host.test:8443/… b",
+            "https://a@b:EXAMPLE@host.test/x": "https://host.test/…",
+            "https://user:pa/ss@host.test/x": "https://host.test/…",
+            "https://user:EXAMPLE@host.test": "https://host.test/…",
+            "https://user:EXAMPLE@host.test?x=1": "https://host.test/…",
+            "s3://AKIAEXAMPLE:EXAMPLE@bucket/key": "s3://bucket/…",
+            "ftp://user:EXAMPLE@files.test/f": "ftp://files.test/…",
+            "rtmp+tls://user:EXAMPLE@[::1]:1935/live": "rtmp+tls://[::1]:1935/…",
+            "https://:EXAMPLE@/p": "https://[REDACTED]/…",
+            "https://user:EXAMPLE@ho%73t.test/p": "https://[REDACTED]/…",
+            "https://host.test/path?q=1#frag": "https://host.test/…",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                redacted = redact(raw)
+                self.assertEqual(redacted, expected)
+                self.assertNotIn("EXAMPLE", redacted)
+
+    def test_leftover_credentials_are_masked_without_a_scheme(self) -> None:
+        for raw in ("https://us er:EXAMPLE@host.test/a", "proxy user:EXAMPLE@host.test"):
+            with self.subTest(raw=raw):
+                self.assertNotIn("EXAMPLE", redact(raw))
+
+
 class DownloadLoggingTests(unittest.TestCase):
     def test_logs_host_only_and_requests_the_exact_url(self) -> None:
         opened: list[str] = []

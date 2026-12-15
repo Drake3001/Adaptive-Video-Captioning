@@ -15,7 +15,18 @@ files. Keys are only read when model clients are created for a run.
 from video_captioning.config import PipelineConfig
 
 cfg = PipelineConfig.from_yaml("config/pipeline.example.yaml")  # raises ConfigError
-options = cfg.preprocess_options       # options for video_captioning.preprocessing
+cfg.preprocessing                      # a video_captioning.preprocessing.PreprocessingConfig
+```
+
+The `preprocessing` section is the preprocessing package's own
+`PreprocessingConfig`, so it can also be used on its own, without a pipeline
+file or API keys:
+
+```python
+from video_captioning.preprocessing import PreprocessingConfig, VideoProcessor
+
+config = PreprocessingConfig.model_validate({"sampling": {"method": "uniform", "fps": 2.0}})
+result = VideoProcessor(config).process("videos/demo.mp4")  # raises PreprocessingError
 ```
 
 See [the example](../config/pipeline.example.yaml) for a starting point.
@@ -39,20 +50,28 @@ See [the example](../config/pipeline.example.yaml) for a starting point.
 
 Every key is optional; omitted keys use the defaults below. Unknown keys are
 rejected (including typos inside sections), as is the old flat layout
-(`input`, `output`, `pipeline`, `vlm`, `captions`).
+(`input`, `output`, `pipeline`, `vlm`, `captions`). Numbers must be finite
+(`.inf` and `.nan` are rejected).
 
 ### `preprocessing`
 
 | Key | Default | Constraint | Meaning |
 |-----|---------|------------|---------|
-| `strategy` | `smart` | `smart` \| `naive` | `smart` needs `ffmpeg` and `ffprobe` |
-| `sampling.fps` | `1.0` | > 0 | `naive` only: target sampling rate |
-| `sampling.max_frames` | `240` | ≥ 1 or `null` | Cap before pruning (`naive`) or on selected frames (`smart`); `null` disables |
-| `sampling.context_frames` | `4` | ≥ 0 | `smart` only: background context frames to keep |
-| `sampling.prune_threshold` | `5.0` | ≥ 0 | `naive` only: mean absolute-difference pruning threshold |
+| `reading.max_dim` | `512` | ≥ 16 | Longest edge of each decoded frame in pixels |
+| `sampling.method` | `adaptive` | `adaptive` \| `uniform` | `adaptive`: FFmpeg decoding and change-based selection (needs `ffmpeg` and `ffprobe`); `uniform`: OpenCV, fixed rate |
+| `sampling.fps` | `1.0` | > 0 | `uniform` only: target sampling rate |
+| `sampling.max_frames` | `240` | ≥ 1 or `null` | Cap before pruning (`uniform`) or on selected frames (`adaptive`); `null` disables |
+| `sampling.context_frames` | `4` | ≥ 0 | `adaptive` only: background context frames to keep |
+| `sampling.seed` | `null` | integer or `null` | `adaptive` only: fixes the random selection for reproducible runs |
+| `pruning.threshold` | `5.0` | ≥ 0 | `uniform` only: mean absolute-difference threshold for dropping near-duplicates |
 | `encoding.upload_mode` | `grid` | `grid` \| `frames` | JPEG contact sheets or individual JPEGs |
-| `encoding.max_dim` | `512` | ≥ 16 | Longest edge of each frame in pixels |
 | `encoding.grid_cols`, `encoding.grid_rows` | `4`, `4` | ≥ 1 | Grid layout; unused in `frames` mode |
+| `encoding.jpeg_quality` | `85` | 1–100 | JPEG quality of grids and frames |
+
+Keys of the previous layout are rejected with a hint: `strategy` is now
+`sampling.method` (`smart` → `adaptive`, `naive` → `uniform`),
+`encoding.max_dim` is `reading.max_dim` and `sampling.prune_threshold` is
+`pruning.threshold`.
 
 ### `inference`
 

@@ -1,3 +1,5 @@
+"""Shared JPEG encoding of selected frames: individual frames or grid montages."""
+
 from __future__ import annotations
 
 import base64
@@ -5,6 +7,7 @@ import base64
 import cv2
 import numpy as np
 
+from video_captioning.preprocessing.config import EncodingConfig
 from video_captioning.preprocessing.types import Frame, GridImage, PreprocessingError
 
 
@@ -91,3 +94,13 @@ def frames_to_grid_b64(
         )
 
     return grids
+
+
+def encode_frames(frames: list[Frame], config: EncodingConfig) -> tuple[list[GridImage], list[str]]:
+    """Encode chronologically ordered frames as ``(grids, frames_b64)`` for the upload mode."""
+    if config.upload_mode == "frames":
+        return [], frames_to_b64_list(frames, quality=config.jpeg_quality)
+    grids = frames_to_grid_b64(
+        frames, cols=config.grid_cols, rows=config.grid_rows, quality=config.jpeg_quality
+    )
+    return grids, []

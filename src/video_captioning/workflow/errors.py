@@ -20,8 +20,11 @@ from video_captioning.schemas import AnalysisValidationError
 
 MAX_MESSAGE_LENGTH = 300
 
-_URL_RE = re.compile(r"\b(https?)://([^/\s?#'\"<>]+)[^\s'\"<>]*", re.IGNORECASE)
+_URL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*)://([^\s'\"<>]*)")
+_HOST_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?")
 _SECRET_RES = (
+    # ``user:password@`` left over when whitespace split a malformed URL.
+    re.compile(r"[^\s/@'\"<>]+:[^\s/@'\"<>]*@"),
     re.compile(r"(?i)\bbearer\s+[^\s'\"]+"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"),
     re.compile(r"\bfw_[A-Za-z0-9]{6,}"),
@@ -36,9 +39,24 @@ _OWN_ERRORS = (
 )
 
 
+def _redact_url(match: re.Match[str]) -> str:
+    """``scheme://host[:port]/…``; userinfo, path, query and fragment are dropped.
+
+    Everything up to the last ``@`` before the query/fragment counts as userinfo,
+    so malformed credentials (extra ``@``, ``/`` or ``:``) are dropped as well.
+    Anything that does not look like a plain host is replaced entirely.
+    """
+    scheme, rest = match.group(1), match.group(2)
+    authority = re.split(r"[?#]", rest, maxsplit=1)[0].rpartition("@")[2]
+    host = authority.split("/", 1)[0]
+    if not _HOST_RE.fullmatch(host):
+        host = "[REDACTED]"
+    return f"{scheme}://{host}/…"
+
+
 def redact(text: str) -> str:
-    """Drop URL paths/queries (keep scheme and host), mask secrets and truncate."""
-    text = _URL_RE.sub(lambda m: f"{m.group(1)}://{m.group(2)}/…", text)
+    """Drop URL userinfo, paths and queries (keep scheme and host), mask secrets, truncate."""
+    text = _URL_RE.sub(_redact_url, text)
     for pattern in _SECRET_RES:
         text = pattern.sub("[REDACTED]", text)
     text = " ".join(text.split())

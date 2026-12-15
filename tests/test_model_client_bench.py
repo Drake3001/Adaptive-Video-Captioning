@@ -14,7 +14,7 @@ TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
 
 class ModelClientBenchTests(unittest.TestCase):
-    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.VideoProcessor.process")
     @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_reports_pipeline_stages(
         self,
@@ -56,7 +56,7 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertIn("model_request", result["timings_s"])
         model_client.generate_from_frame_grids.assert_called_once()
 
-    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.VideoProcessor.process")
     @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_can_include_full_responses(
         self,
@@ -84,7 +84,7 @@ class ModelClientBenchTests(unittest.TestCase):
 
         self.assertEqual(result["outputs"][0]["response"], "full response")
 
-    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.VideoProcessor.process")
     @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_records_failure_when_model_call_fails(
         self,
@@ -116,7 +116,7 @@ class ModelClientBenchTests(unittest.TestCase):
         self.assertEqual(result["outputs"][0]["grids_sent"], 2)
         self.assertIn("model failed", result["outputs"][0]["error"])
 
-    @patch("video_captioning.benchmarks.model.preprocess")
+    @patch("video_captioning.benchmarks.model.VideoProcessor.process")
     @patch("video_captioning.benchmarks.model.resolve_video_path")
     def test_process_task_fails_each_prompt_when_no_grids(
         self,
@@ -254,7 +254,7 @@ class ModelClientBenchTests(unittest.TestCase):
         main(runs=1)
 
         run_parallel_bench.assert_awaited_once()
-        self.assertEqual(run_parallel_bench.await_args.kwargs["options"].strategy, "smart")
+        self.assertEqual(run_parallel_bench.await_args.kwargs["preprocessing"].sampling.method, "adaptive")
         report = write_report.call_args.args[1]
         self.assertFalse(report["params"]["sequential"])
         self.assertIn("parallelism", report["params"])

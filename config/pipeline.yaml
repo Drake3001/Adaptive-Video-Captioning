@@ -4,15 +4,17 @@
 # Requires FIREWORKS_API_KEY and OPENROUTER_API_KEY in the environment or credentials/.env.
 
 preprocessing:
-  strategy: smart
+  reading:
+    max_dim: 512
   sampling:
+    method: adaptive
     fps: 1.0
     max_frames: 32
     context_frames: 4
-    prune_threshold: 5.0
+  pruning:
+    threshold: 5.0
   encoding:
     upload_mode: frames
-    max_dim: 512
     grid_cols: 4
     grid_rows: 4
 

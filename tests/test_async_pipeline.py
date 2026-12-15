@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from video_captioning.models.prompts import Prompt
 from video_captioning.benchmarks.model import run_model_benchmark_tasks
-from video_captioning.preprocessing.options import PreprocessOptions, UploadMode
+from video_captioning.preprocessing import PreprocessingConfig, UploadMode
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
 from video_captioning.workflow.async_pipeline import CaptionParams, run_workflow_tasks
 from video_captioning.workflow.execution import ConcurrencyConfig
@@ -89,7 +89,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 skip_download=True,
                 prompts=[TEST_PROMPT],
                 include_responses=False,
-                options=PreprocessOptions(strategy="smart"),
+                preprocessing=PreprocessingConfig(),
             )
 
         self.assertEqual(len(results), 2)
@@ -106,7 +106,7 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         client = MagicMock()
         client.generate_from_frame_grids = AsyncMock(return_value='{"summary":"ok"}')
         task = VideoTask(task_id="v1", video_url="https://example.test/v1.mp4")
-        options = PreprocessOptions(strategy="smart")
+        preprocessing = PreprocessingConfig.model_validate({"sampling": {"method": "uniform"}})
         with patch("video_captioning.workflow.execution.ProcessPoolExecutor"):
             (report,) = await run_model_benchmark_tasks(
                 [task],
@@ -115,9 +115,9 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
                 skip_download=True,
                 prompts=[TEST_PROMPT],
                 include_responses=True,
-                options=options,
+                preprocessing=preprocessing,
             )
-        preprocess_video.assert_awaited_once_with("v1", Path("videos/v1.mp4"), options)
+        preprocess_video.assert_awaited_once_with("v1", Path("videos/v1.mp4"), preprocessing)
         client.generate_from_frame_grids.assert_awaited_once_with(
             ["grid1"], TEST_PROMPT.system, TEST_PROMPT.user, grids_meta=payload.grids_meta
         )

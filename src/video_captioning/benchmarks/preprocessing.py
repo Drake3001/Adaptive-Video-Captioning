@@ -27,17 +27,20 @@ from video_captioning.schemas import VideoTask, require_valid_tasks
 from video_captioning.workflow.errors import public_error
 from video_captioning.io.download import resolve_video_path
 
-from video_captioning.preprocessing.api import preprocess
-from video_captioning.preprocessing.options import (
+from video_captioning.preprocessing import (
+    PreprocessingConfig,
+    PreprocessingError,
+    SamplingMethod,
+    VideoProcessor,
+)
+from video_captioning.preprocessing.config import (
     DEFAULT_GRID_COLS,
     DEFAULT_GRID_ROWS,
     DEFAULT_MAX_DIM,
     DEFAULT_MAX_FRAMES,
     DEFAULT_PRUNE_THRESHOLD,
     DEFAULT_TARGET_FPS,
-    PreprocessOptions,
 )
-from video_captioning.preprocessing.types import PreprocessingError
 
 log = structlog.get_logger(__name__)
 
@@ -45,6 +48,25 @@ DEFAULT_TASKS_PATH = Path("input/tasks.json")
 DEFAULT_VIDEOS_DIR = Path("videos")
 DEFAULT_OUTPUT_DIR = Path("output")
 BENCH_SUBDIR = "processing"
+
+
+def benchmark_preprocessing_config(
+    method: SamplingMethod,
+    *,
+    fps: float = DEFAULT_TARGET_FPS,
+    max_dim: int = DEFAULT_MAX_DIM,
+    prune_threshold: float = DEFAULT_PRUNE_THRESHOLD,
+    grid_cols: int = DEFAULT_GRID_COLS,
+    grid_rows: int = DEFAULT_GRID_ROWS,
+    max_frames: int | None = DEFAULT_MAX_FRAMES,
+) -> PreprocessingConfig:
+    """Validated preprocessing settings from the benchmark command-line flags."""
+    return PreprocessingConfig.model_validate({
+        "reading": {"max_dim": max_dim},
+        "sampling": {"method": method, "fps": fps, "max_frames": max_frames},
+        "pruning": {"threshold": prune_threshold},
+        "encoding": {"grid_cols": grid_cols, "grid_rows": grid_rows},
+    })
 
 
 def _write_report(output_dir: Path, report: dict) -> Path:
@@ -105,18 +127,16 @@ def process_task(
     video_path = resolve_video_path(task, videos_dir, skip_download)
     t1 = time.perf_counter()
 
-    result = preprocess(
-        task_id,
-        video_path,
-        options=PreprocessOptions(
-            fps=fps,
-            max_dim=max_dim,
-            prune_threshold=prune_threshold,
-            grid_cols=grid_cols,
-            grid_rows=grid_rows,
-            max_frames=max_frames,
-        ),
+    config = benchmark_preprocessing_config(
+        "uniform",
+        fps=fps,
+        max_dim=max_dim,
+        prune_threshold=prune_threshold,
+        grid_cols=grid_cols,
+        grid_rows=grid_rows,
+        max_frames=max_frames,
     )
+    result = VideoProcessor(config).process(video_path, task_id=task_id)
     t2 = time.perf_counter()
 
     gc.collect()
@@ -125,7 +145,6 @@ def process_task(
     meta = result.metadata
     return {
         "task_id": task_id,
-        "video_url": task.video_url,
         "video_path": str(video_path),
         "metadata": {
             "duration_sec": meta.duration_sec,
@@ -210,7 +229,6 @@ def main(
             except (PreprocessingError, KeyError, FileNotFoundError, OSError) as exc:
                 result = {
                     "task_id": task.task_id,
-                    "video_url": task.video_url,
                     "status": "failed",
                     "error": public_error(exc),
                 }

@@ -22,7 +22,7 @@ from video_captioning import config as workflow_config
 from video_captioning.config import ConfigError, load_pipeline_config
 from video_captioning.models.prompts import load_prompt
 from video_captioning.models.types import ModelRequestError
-from video_captioning.preprocessing.options import PreprocessOptions, UploadMode
+from video_captioning.preprocessing import PreprocessingConfig, UploadMode
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -82,7 +82,7 @@ class MainEntrypointTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.clients: list[FakeModelClient] = []
-        self.preprocess_options: list[PreprocessOptions] = []
+        self.preprocess_configs: list[PreprocessingConfig] = []
         self.downloads: list[tuple[str, bool]] = []
         self.fail_task_ids: set[str] = set()
 
@@ -118,9 +118,9 @@ class MainEntrypointTests(unittest.TestCase):
             raise HTTPError(f"{task.video_url}?X-Goog-Signature=SECRET", 403, "Forbidden SECRET", None, None)
         return videos_dir / f"{task.task_id}.mp4"
 
-    async def _fake_preprocess(self, task_id, video_path, options) -> PreprocessedVideo:
-        self.preprocess_options.append(options)
-        return _preprocessed(task_id, options.upload_mode)
+    async def _fake_preprocess(self, task_id, video_path, config) -> PreprocessedVideo:
+        self.preprocess_configs.append(config)
+        return _preprocessed(task_id, config.encoding.upload_mode)
 
     # -- helpers -------------------------------------------------------------
 
@@ -150,8 +150,8 @@ class MainEntrypointTests(unittest.TestCase):
         config_path.write_text(
             f"""
 preprocessing:
-  strategy: smart
   sampling:
+    method: adaptive
     max_frames: 8
   encoding:
     upload_mode: {upload_mode}
@@ -216,7 +216,7 @@ inference:
         system, user = vlm.generate_from_frame_grids.await_args.args[1:3]
         grid_prompt = load_prompt("detailed_chronological")
         self.assertEqual((system, user), (grid_prompt.system, grid_prompt.user))
-        self.assertTrue(all(options.upload_mode == "grid" for options in self.preprocess_options))
+        self.assertTrue(all(c.encoding.upload_mode == "grid" for c in self.preprocess_configs))
         self.assertEqual(self.downloads, [("v1", False), ("v2", False)])
 
     def test_frames_mode_uses_individual_frames_and_frames_prompt(self) -> None:
@@ -232,7 +232,7 @@ inference:
         call = vlm.generate_from_individual_frames.await_args
         self.assertEqual(call.args[1:3], (frames_prompt.system, frames_prompt.user))
         self.assertEqual(call.kwargs["frame_timestamps"], [0.0, 1.0])
-        self.assertTrue(all(options.upload_mode == "frames" for options in self.preprocess_options))
+        self.assertTrue(all(c.encoding.upload_mode == "frames" for c in self.preprocess_configs))
 
     def test_failed_task_is_isolated_and_output_is_still_written(self) -> None:
         self.fail_task_ids = {"v1"}
@@ -268,6 +268,29 @@ inference:
         })
         self.assertEqual(results[1]["status"], "partial")
         self.assertNotIn("SECRET", (self.tmp / "out" / "results.json").read_text(encoding="utf-8"))
+
+    def test_clients_only_for_requested_known_styles_and_mixed_styles_are_partial(self) -> None:
+        tasks = [{
+            "task_id": "v1",
+            "video_url": "https://example.test/a.mp4",
+            "styles": ["formal", "not_a_style"],
+        }]
+        self._run(self._write_config("grid", tasks=tasks))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual(results[0]["status"], "partial")
+        self.assertEqual(_captions(results[0]), {"formal": "caption via fake-caption", "not_a_style": None})
+        # The sarcastic override (its own model) is not requested, so no client for it.
+        self.assertEqual(sorted(c.kwargs["model"] for c in self.clients), ["fake-caption", "fake-vlm"])
+
+    def test_only_unknown_styles_create_no_clients_and_need_no_keys(self) -> None:
+        tasks = [{"task_id": "v1", "video_url": "https://example.test/a.mp4", "styles": ["nope"]}]
+        self._run(self._write_config("grid", tasks=tasks))
+
+        results = self._read_results(self.tmp / "out" / "results.json")
+        self.assertEqual(results[0]["status"], "failed")
+        self.assertIn("No caption client configured for styles: nope", results[0]["error"])
+        self.assertEqual((self.clients, self.downloads), ([], []))
 
     def test_all_styles_failed_gives_task_error_and_keeps_style_details(self) -> None:
         config_path = self._write_config(

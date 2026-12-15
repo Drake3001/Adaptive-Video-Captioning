@@ -11,9 +11,9 @@ to write captions.
 
 ## Setup
 
-Use Python 3.13 or newer with `uv`. The `smart` strategy also needs `ffmpeg`
-and `ffprobe` on `PATH`; the Docker image includes both. The `naive` strategy
-uses OpenCV and does not require the FFmpeg executables.
+Use Python 3.13 or newer with `uv`. The default `adaptive` sampling method also
+needs `ffmpeg` and `ffprobe` on `PATH`; the Docker image includes both. The
+`uniform` method uses OpenCV and does not require the FFmpeg executables.
 
 ```bash
 uv sync --frozen
@@ -98,7 +98,7 @@ uv run --frozen run --help
 The test suite does not call external model APIs. Use `bench-preprocessing`
 (`bench`) to measure video preprocessing, or `bench-model` (`bench2`) to
 include configured model calls. See the [command reference](SCRIPT_README.md)
-for the strategy used by each benchmark mode.
+for the sampling method used by each benchmark mode.
 
 ## Output
 

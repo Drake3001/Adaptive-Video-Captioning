@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -46,6 +46,57 @@ class StageWorkers:
         )
 
 
+async def gather_or_cancel[Result](awaitables: Iterable[Awaitable[Result]]) -> list[Result]:
+    """Like ``asyncio.gather``, but no child outlives the call.
+
+    If any child fails or is cancelled (also when it cancels itself), the others
+    are cancelled and awaited before that outcome is re-raised; a cancelled
+    child re-raises ``CancelledError``. If the caller is cancelled, all children
+    are cancelled and awaited first. Results keep the input order. Callers that
+    want partial results convert ordinary errors inside their children.
+    """
+    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    failed: asyncio.Future[Result] | None = None
+    try:
+        pending: set[asyncio.Future[Result]] = set(tasks)
+        while pending and failed is None:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            failed = next((task for task in tasks if task in done and _failed(task)), None)
+    finally:
+        await _cancel_and_wait(tasks)
+    if failed is not None:
+        if failed.cancelled():
+            raise asyncio.CancelledError()
+        raise failed.exception()  # type: ignore[misc]
+    return [task.result() for task in tasks]
+
+
+def _failed(task: asyncio.Future) -> bool:
+    return task.cancelled() or task.exception() is not None
+
+
+async def _cancel_and_wait(tasks: list[asyncio.Future]) -> None:
+    """Cancel unfinished ``tasks`` and wait until every one has finished.
+
+    A cancellation of the caller while waiting is deferred until then, so the
+    resources the children use (clients, pools) are never released under them.
+    """
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    deferred: asyncio.CancelledError | None = None
+    while pending := [task for task in tasks if not task.done()]:
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError as error:
+            deferred = error
+    for task in tasks:  # mark outcomes as retrieved; they are reported by the caller
+        if not task.cancelled():
+            task.exception()
+    if deferred is not None:
+        raise deferred
+
+
 async def run_ordered_tasks[Result](
     tasks: list[VideoTask],
     config: ConcurrencyConfig,
@@ -68,4 +119,4 @@ async def run_ordered_tasks[Result](
                     raise
                 return on_error(task, error)
 
-        return await asyncio.gather(*(run_with_fallback(task) for task in tasks))
+        return await gather_or_cancel(run_with_fallback(task) for task in tasks)

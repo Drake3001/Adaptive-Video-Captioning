@@ -10,11 +10,49 @@ class ModelConfigError(ValueError):
 
 
 class ModelRequestError(RuntimeError):
-    """A model API request failed or could not be built."""
+    """A model API request failed or could not be built.
+
+    ``category`` and ``status_code`` describe an SDK failure without any provider
+    text (``None`` for errors raised by this package itself); the SDK exception
+    stays available as ``__cause__``.
+    """
+
+    def __init__(
+        self, message: str, *, category: str | None = None, status_code: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status_code = status_code
+
+    @classmethod
+    def from_sdk_error(cls, error: BaseException) -> ModelRequestError:
+        """Wrap an SDK exception; the message never includes the provider's text.
+
+        Raise the result ``from error`` to keep the original exception as cause.
+        """
+        reason = sdk_failure_reason(error)
+        status = error.status_code if isinstance(error, openai.APIStatusError) else None
+        return cls(
+            f"Model API request failed: {reason}",
+            category=type(error).__name__,
+            status_code=status,
+        )
 
 
 class ModelResponseError(RuntimeError):
     """A model API response has an unexpected shape or contains no usable JSON."""
+
+
+def sdk_failure_reason(error: BaseException) -> str:
+    """Short reason for an SDK exception (status code, timeout, connection) built
+    from its type and status only, never from its message."""
+    if isinstance(error, openai.APIStatusError):
+        return f"HTTP {error.status_code} ({type(error).__name__})"
+    if isinstance(error, openai.APITimeoutError):
+        return "timeout"
+    if isinstance(error, openai.APIConnectionError):
+        return "connection error"
+    return f"request failed ({type(error).__name__})"
 
 
 def request_failure_reason(error: ModelRequestError) -> str | None:
@@ -24,10 +62,4 @@ def request_failure_reason(error: ModelRequestError) -> str | None:
     cause = error.__cause__
     if cause is None:
         return None
-    if isinstance(cause, openai.APIStatusError):
-        return f"HTTP {cause.status_code} ({type(cause).__name__})"
-    if isinstance(cause, openai.APITimeoutError):
-        return "timeout"
-    if isinstance(cause, openai.APIConnectionError):
-        return "connection error"
-    return f"request failed ({type(cause).__name__})"
+    return sdk_failure_reason(cause)

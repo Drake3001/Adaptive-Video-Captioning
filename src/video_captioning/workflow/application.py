@@ -9,6 +9,7 @@ from video_captioning.config import ModelStageConfig, PipelineConfig
 from video_captioning.inference import (
     Captioner,
     ChatModel,
+    ModelConfigError,
     StyleModel,
     VideoAnalyzer,
     create_async_chat_client,
@@ -16,6 +17,7 @@ from video_captioning.inference import (
 )
 from video_captioning.schemas import InvalidTask, VideoResult, VideoTask
 from video_captioning.workflow.async_pipeline import run_workflow_tasks, unsupported_styles_result
+from video_captioning.workflow.errors import public_error
 
 
 class OwnedChatModel(ChatModel, Protocol):
@@ -75,19 +77,32 @@ class _Clients:
         return self._cache[model_cfg]
 
 
-def _build_captioner(cfg: PipelineConfig, styles: Sequence[str], clients: _Clients) -> Captioner:
-    """Per-style overrides decide the model; equal configs share one client."""
+def _build_captioner(
+    cfg: PipelineConfig, styles: Sequence[str], clients: _Clients
+) -> tuple[Captioner, dict[str, str]]:
+    """Per-style overrides decide the model; equal configs share one client.
+
+    A style whose client cannot be configured (e.g. its provider has no API key)
+    is left out of the captioner and returned with a safe reason, so it fails
+    on its own instead of blocking the other styles.
+    """
     captions = cfg.inference.captions
     style_models = {}
+    unavailable: dict[str, str] = {}
     for style in styles:
         model_cfg = captions.model_for_style(style)
+        try:
+            client = clients.get(model_cfg)
+        except ModelConfigError as error:
+            unavailable[style] = public_error(error)
+            continue
         style_models[style] = StyleModel(
-            clients.get(model_cfg),
+            client,
             temperature=model_cfg.temperature,
             max_tokens=model_cfg.max_tokens,
             timeout_seconds=model_cfg.timeout_seconds,
         )
-    return Captioner(style_models)
+    return Captioner(style_models), unavailable
 
 
 async def caption_videos(
@@ -103,28 +118,36 @@ async def caption_videos(
     ``videos_dir`` holds downloads (or, with ``skip_download``, existing local files
     named ``{task_id}{ext}``). Model clients are created here, only for the known
     styles the tasks request (after per-style overrides), so API keys are only
-    needed for providers that will actually be called. All created clients are
-    closed before returning, also when the run fails.
+    needed for providers that will actually be called. A style whose client
+    cannot be configured fails on its own; tasks left without any available
+    style fail without being downloaded or preprocessed. A configuration error
+    of the shared analysis model still stops the run. All created clients are
+    closed before returning, also when the run fails or is cancelled (only
+    after every task using them has finished).
     """
     resolve_styles = _make_styles_resolver(cfg)
     valid = [task for task in tasks if isinstance(task, VideoTask)]
     needed_styles = _needed_styles(valid, resolve_styles)
 
-    if not needed_styles:
-        processed = [unsupported_styles_result(t.task_id, resolve_styles(t)) for t in valid]
-    else:
-        async with AsyncExitStack() as stack:
-            clients = _Clients(client_factory or create_async_chat_client, stack)
+    async with AsyncExitStack() as stack:
+        clients = _Clients(client_factory or create_async_chat_client, stack)
+        captioner, unavailable = _build_captioner(cfg, needed_styles, clients)
+        if not captioner.styles:
+            processed = [
+                unsupported_styles_result(t.task_id, resolve_styles(t), unavailable) for t in valid
+            ]
+        else:
             analysis = cfg.inference.analysis
             processed = await run_workflow_tasks(
                 valid,
                 analyzer=VideoAnalyzer(clients.get(analysis.stage()), analysis.prompt),
-                captioner=_build_captioner(cfg, needed_styles, clients),
+                captioner=captioner,
                 videos_dir=videos_dir,
                 styles_resolver=resolve_styles,
                 config=cfg.execution,
                 preprocessing=cfg.preprocessing,
                 skip_download=skip_download,
+                unavailable_styles=unavailable,
             )
 
     results = iter(processed)

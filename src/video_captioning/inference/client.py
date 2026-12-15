@@ -7,12 +7,14 @@ other backends can pass any object with a matching ``chat`` coroutine.
 from __future__ import annotations
 
 from typing import Any, Protocol, Self
+from urllib.parse import urlsplit
 
 import structlog
 from openai import AsyncOpenAI, OpenAI, OpenAIError
 
 from video_captioning.inference.config import ModelConfig, load_model_config
 from video_captioning.inference.errors import ModelRequestError, ModelResponseError
+from video_captioning.inference.params import check_generation_params
 from video_captioning.inference.settings import ModelSettings
 
 log = structlog.get_logger(__name__)
@@ -35,6 +37,20 @@ class ChatModel(Protocol):
     ) -> str: ...
 
 
+def safe_endpoint(base_url: str) -> str:
+    """``scheme://host[:port]/path`` of ``base_url``: userinfo, query and fragment
+    are dropped so credentials or signed parameters never reach the logs."""
+    try:
+        parts = urlsplit(base_url)
+        port = f":{parts.port}" if parts.port is not None else ""
+    except ValueError:
+        return "[invalid URL]"
+    host = parts.hostname or ""
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}{port}{parts.path}"
+
+
 class _ClientBase:
     def __init__(self, config: ModelConfig) -> None:
         self.config = config
@@ -48,11 +64,12 @@ class _ClientBase:
     ) -> tuple[dict[str, Any], float]:
         if not messages:
             raise ModelRequestError("messages must contain at least one message")
+        check_generation_params(temperature, max_tokens, timeout_seconds)
         log.info(
             "model_request_started",
             provider=self.config.provider,
             model=self.config.model,
-            url=f"{self.config.base_url}/chat/completions",
+            url=f"{safe_endpoint(self.config.base_url)}/chat/completions",
         )
         params = {
             "model": self.config.model,
@@ -97,7 +114,7 @@ class AsyncChatClient(_ClientBase):
                 **params
             )
         except OpenAIError as error:
-            raise ModelRequestError(f"Model API request failed: {error}") from error
+            raise ModelRequestError.from_sdk_error(error) from error
         return self._completed(response)
 
     async def aclose(self) -> None:
@@ -134,7 +151,7 @@ class ChatClient(_ClientBase):
         try:
             response = self._client.with_options(timeout=timeout).chat.completions.create(**params)
         except OpenAIError as error:
-            raise ModelRequestError(f"Model API request failed: {error}") from error
+            raise ModelRequestError.from_sdk_error(error) from error
         return self._completed(response)
 
     def close(self) -> None:

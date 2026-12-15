@@ -254,5 +254,125 @@ def _completion(content: str) -> SimpleNamespace:
     )
 
 
+PROVIDER_SECRET = "sk-live-PROVIDERSECRET"
+
+
+def _provider_status_error(code: int):
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.test/v1/chat/completions")
+    response = httpx.Response(code, request=request, text=f'{{"error": "{PROVIDER_SECRET}"}}')
+    return openai.AuthenticationError(
+        f"Error code: {code} - {PROVIDER_SECRET}", response=response, body={"error": PROVIDER_SECRET}
+    )
+
+
+def _sdk(side_effect=None, result=None, *, is_async: bool = False) -> Mock:
+    sdk = Mock()
+    sdk.with_options.return_value = sdk
+    create = AsyncMock() if is_async else Mock()
+    create.side_effect = side_effect
+    create.return_value = result
+    sdk.chat.completions.create = create
+    return sdk
+
+
+class SafeErrorsAndLogsTests(unittest.IsolatedAsyncioTestCase):
+    BASE_URL = "https://user:pa55word@proxy.test:8443/v1?api_key=QUERYSECRET#FRAGSECRET"
+
+    def _config(self):
+        return load_model_config(
+            api_key="k", model="m", base_url=self.BASE_URL, settings=_settings()
+        )
+
+    def _assert_safe(self, error: ModelRequestError, cause) -> None:
+        self.assertNotIn(PROVIDER_SECRET, str(error))
+        self.assertEqual(str(error), "Model API request failed: HTTP 401 (AuthenticationError)")
+        self.assertEqual(error.status_code, 401)
+        self.assertEqual(error.category, "AuthenticationError")
+        self.assertIs(error.__cause__, cause)
+
+    def test_sync_status_error_hides_provider_text(self) -> None:
+        cause = _provider_status_error(401)
+        client = ChatClient(self._config(), sdk_client=_sdk(side_effect=cause))
+        with self.assertRaises(ModelRequestError) as caught:
+            client.chat([{"role": "user", "content": "x"}])
+        self._assert_safe(caught.exception, cause)
+
+    async def test_async_status_error_hides_provider_text(self) -> None:
+        cause = _provider_status_error(401)
+        client = AsyncChatClient(self._config(), sdk_client=_sdk(side_effect=cause, is_async=True))
+        with self.assertRaises(ModelRequestError) as caught:
+            await client.chat([{"role": "user", "content": "x"}])
+        self._assert_safe(caught.exception, cause)
+
+    async def test_connection_and_timeout_errors_have_safe_categories(self) -> None:
+        import httpx
+        import openai
+
+        request = httpx.Request("POST", "https://api.test/v1?sig=SECRET")
+        for cause, text in (
+            (openai.APITimeoutError(request=request), "timeout"),
+            (openai.APIConnectionError(message="SECRET reset", request=request), "connection error"),
+        ):
+            with self.subTest(text=text):
+                client = AsyncChatClient(self._config(), sdk_client=_sdk(side_effect=cause, is_async=True))
+                with self.assertRaises(ModelRequestError) as caught:
+                    await client.chat([{"role": "user", "content": "x"}])
+                self.assertEqual(str(caught.exception), f"Model API request failed: {text}")
+                self.assertIsNone(caught.exception.status_code)
+                self.assertIs(caught.exception.__cause__, cause)
+
+    def test_logged_url_has_no_userinfo_query_or_fragment(self) -> None:
+        from structlog.testing import capture_logs
+
+        client = ChatClient(self._config(), sdk_client=_sdk(result=_completion("ok")))
+        with capture_logs() as logs:
+            client.chat([{"role": "user", "content": "x"}])
+        started = next(entry for entry in logs if entry["event"] == "model_request_started")
+        self.assertEqual(started["url"], "https://proxy.test:8443/v1/chat/completions")
+        for secret in ("user", "pa55word", "QUERYSECRET", "FRAGSECRET"):
+            self.assertNotIn(secret, str(logs))
+
+    def test_safe_endpoint_variants(self) -> None:
+        from video_captioning.inference.client import safe_endpoint
+
+        self.assertEqual(safe_endpoint("http://[::1]:8000/v1?k=s"), "http://[::1]:8000/v1")
+        self.assertEqual(safe_endpoint("https://h.test"), "https://h.test")
+        self.assertEqual(safe_endpoint("https://h.test:notaport/v1"), "[invalid URL]")
+
+
+class GenerationParamTests(unittest.IsolatedAsyncioTestCase):
+    BAD = (
+        {"temperature": float("nan")},
+        {"temperature": float("inf")},
+        {"temperature": 2.5},
+        {"timeout_seconds": float("inf")},
+        {"timeout_seconds": float("nan")},
+        {"timeout_seconds": 0},
+        {"max_tokens": 0},
+        {"max_tokens": True},
+        {"max_tokens": 1.5},
+    )
+
+    def test_explicit_config_values_must_be_finite_and_in_range(self) -> None:
+        for bad in self.BAD:
+            with self.subTest(**{k: repr(v) for k, v in bad.items()}), self.assertRaises(ModelConfigError):
+                load_model_config(api_key="k", model="m", settings=_settings(), **bad)
+
+    async def test_per_call_overrides_are_rejected_before_the_request(self) -> None:
+        sdk = _sdk(result=_completion("ok"), is_async=True)
+        client = AsyncChatClient(load_model_config(api_key="k", model="m", settings=_settings()), sdk_client=sdk)
+        for bad in self.BAD:
+            with self.subTest(**{k: repr(v) for k, v in bad.items()}), self.assertRaises(ModelRequestError):
+                await client.chat([{"role": "user", "content": "x"}], **bad)
+        sdk.chat.completions.create.assert_not_called()
+        self.assertEqual(
+            await client.chat([{"role": "user", "content": "x"}], temperature=0, max_tokens=1, timeout_seconds=0.5),
+            "ok",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

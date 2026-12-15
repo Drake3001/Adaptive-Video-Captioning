@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from video_captioning.inference.errors import ModelConfigError
+from video_captioning.inference.params import check_generation_params
 from video_captioning.inference.settings import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_PROVIDER,
@@ -70,6 +71,7 @@ def load_model_config(
     """Combine explicit values with environment settings; explicit values win."""
     settings = settings or ModelSettings.load()
     provider, api_key, model, base_url = map(_clean, (provider, api_key, model, base_url))
+    check_generation_params(temperature, max_tokens, timeout_seconds, error=ModelConfigError)
 
     provider_name = (provider or settings.model_provider or DEFAULT_PROVIDER).lower()
     provider_defaults = PROVIDER_DEFAULTS.get(provider_name)

@@ -61,7 +61,9 @@ Dependencies point one way: `cli` → `workflow` → `config`, `io`;
 2. `uniform` sampling reads frames at a target rate with OpenCV and prunes
    visually similar frames. `adaptive` sampling streams frames from FFmpeg,
    selects frames near changes and samples background context; its selection
-   varies between runs unless `sampling.seed` is set. Both methods
+   varies between runs unless `sampling.seed` is set (a seed makes runs of the
+   same package version repeatable; it does not reproduce older versions,
+   whose selection could contain duplicate frames). Both methods
    return chronological timestamps, video metadata, and either base64 JPEG
    grids with grid metadata or one base64 JPEG per selected frame.
 3. `VideoAnalyzer` sends grids with layout metadata or individual frames with
@@ -87,14 +89,23 @@ Dependencies point one way: `cli` → `workflow` → `config`, `io`;
   `max_inference_workers`. Different tasks can be in different stages at
   the same time. One task's caption styles can also run concurrently after
   its VLM analysis is ready. Results are collected in input order.
-- Invalid configuration, unreadable input or failure to initialize a model
-  client stops the run before per-task processing. A failing caption request
-  only marks its own style with `error` (task `partial`). A failure in
-  download, preprocessing, the VLM call or analysis validation marks the task
-  `failed` with the error on every requested style; other tasks still finish.
-  Styles without a configured caption client fail individually, and a task
-  whose styles are all unknown fails before download. Failure
-  to write the final JSON is reported as a command failure.
+- Invalid configuration, unreadable input or failure to initialize the
+  shared analysis model client stops the run before per-task processing. A
+  caption style whose client cannot be configured (e.g. its provider has no
+  API key) fails on its own with a `ModelConfigError` on that style, like an
+  unknown style; a task left without any available style fails before
+  download and preprocessing. A failing caption request only marks its own
+  style with `error` (task `partial`). A failure in download, preprocessing,
+  the VLM call or analysis validation marks the task `failed` with the error
+  on every requested style; other tasks still finish. Failure to write the
+  final JSON is reported as a command failure.
+- Cancellation is not converted into a result: if a task or caption request
+  is cancelled (or the run is), its siblings are cancelled and awaited before
+  the cancellation propagates, so model clients are closed only after no
+  request uses them.
+- Model request errors carry only a safe category and HTTP status (the SDK
+  exception stays as `__cause__`), never the provider's response text; logs
+  show the endpoint without userinfo, query or fragment.
 - The CLI does not write intermediate analyses or images and does not
   checkpoint in-progress tasks. Drive upload is a separate command.
 

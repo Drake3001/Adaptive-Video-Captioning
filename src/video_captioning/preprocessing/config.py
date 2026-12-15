@@ -54,7 +54,11 @@ class SamplingConfig(_Section):
     context_frames: int = Field(
         DEFAULT_CONTEXT_FRAMES, ge=0, description="adaptive only: background context frames"
     )
-    seed: Annotated[int, Field(ge=0)] | None = Field(None, description="adaptive only: fixes the random selection")
+    seed: Annotated[int, Field(ge=0)] | None = Field(
+        None,
+        description="adaptive only: fixes the random selection; repeatable within one package "
+        "version, not across versions (deduplication changed earlier selections)",
+    )
 
 
 class PruningConfig(_Section):

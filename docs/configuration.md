@@ -61,8 +61,8 @@ rejected (including typos inside sections), as is the old flat layout
 | `sampling.method` | `adaptive` | `adaptive` \| `uniform` | `adaptive`: FFmpeg decoding and change-based selection (needs `ffmpeg` and `ffprobe`); `uniform`: OpenCV, fixed rate |
 | `sampling.fps` | `1.0` | > 0 | `uniform` only: target sampling rate |
 | `sampling.max_frames` | `240` | ≥ 1 or `null` | Cap before pruning (`uniform`) or on selected frames (`adaptive`); `null` disables. For `adaptive` it also bounds memory: at most `max_frames` + 16 decoded frames are held, at the cost of a second decoding pass for long or busy videos; with `null` all candidate frames are held |
-| `sampling.context_frames` | `4` | ≥ 0 | `adaptive` only: background context frames to keep |
-| `sampling.seed` | `null` | integer or `null` | `adaptive` only: fixes the random selection for reproducible runs |
+| `sampling.context_frames` | `4` | ≥ 0 | `adaptive` only: background context frames to keep; with `0` no background candidates are collected or held |
+| `sampling.seed` | `null` | integer or `null` | `adaptive` only: fixes the random selection, so repeated runs of the same package version select the same frames. Selections may differ from older versions for the same seed (for example, a frame is no longer selected twice as background and important) |
 | `pruning.threshold` | `5.0` | ≥ 0 | `uniform` only: mean absolute-difference threshold for dropping near-duplicates |
 | `encoding.upload_mode` | `grid` | `grid` \| `frames` | JPEG contact sheets or individual JPEGs |
 | `encoding.grid_cols`, `encoding.grid_rows` | `4`, `4` | ≥ 1 | Grid layout; unused in `frames` mode |

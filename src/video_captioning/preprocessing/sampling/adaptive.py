@@ -2,7 +2,8 @@
 
 Selection (unchanged): frames where the change detector fires are kept together
 with ``PADDING`` frames before and after them ("important"); about 10 % of the
-remaining frames become background candidates. The result takes up to
+remaining frames become background candidates (none with ``context_frames: 0``,
+so no background images are held then). The result takes up to
 ``context_frames`` background frames and fills the rest of ``max_frames`` with
 important frames, sampled with weights favouring the strongest global change
 peaks when there are too many. Frames are returned in chronological order and
@@ -146,6 +147,7 @@ class AdaptiveSampler:
         """Pass 1: detector over every frame; marks for all candidates, images only
         while the candidates fit ``image_budget`` (always when it is ``None``)."""
         detector = self.detector_factory()
+        collect_background = config.sampling.context_frames > 0
         important: list[_Mark] = []
         background: list[_Mark] = []
         seen: set[int] = set()
@@ -190,7 +192,7 @@ class AdaptiveSampler:
                 elif countdown > 0:
                     add_important(mark, image)
                     countdown -= 1
-                elif rng.random() < BACKGROUND_PROBABILITY:
+                elif collect_background and rng.random() < BACKGROUND_PROBABILITY:
                     background.append(mark)
                     keep(mark, image)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from video_captioning.inference.errors import ModelResponseError
@@ -33,8 +34,18 @@ def parse_json_from_model_response(text: str) -> Any:
 
 
 def format_json_for_prompt(value: Any) -> str:
-    """Format parsed JSON data for insertion into a text prompt."""
-    return json.dumps(value, indent=2, ensure_ascii=False)
+    """Format parsed JSON data for insertion into a text prompt.
+
+    Any ``Mapping`` (e.g. ``UserDict``, ``MappingProxyType``), also nested, is
+    written as a JSON object.
+    """
+    return json.dumps(value, indent=2, ensure_ascii=False, default=_json_default)
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return dict(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def _extract_outer_json(text: str, start_char: str, end_char: str) -> str | None:

@@ -44,5 +44,29 @@ class ModelResponseParsingTests(unittest.TestCase):
         self.assertEqual(formatted, '{\n  "setting": "ocean"\n}')
 
 
+
+class FormatJsonForPromptTests(unittest.TestCase):
+    def test_mappings_are_serialized_as_objects(self) -> None:
+        import json
+        from collections import UserDict
+        from types import MappingProxyType
+
+        from video_captioning.inference import build_caption_prompt, format_json_for_prompt
+
+        value = UserDict({"scene": "beach", "nested": MappingProxyType({"n": 1}), "items": [UserDict(a=2)]})
+        self.assertEqual(
+            json.loads(format_json_for_prompt(value)),
+            {"scene": "beach", "nested": {"n": 1}, "items": [{"a": 2}]},
+        )
+        prompt = build_caption_prompt("formal", UserDict({"scene": "beach"}))
+        self.assertIn('"scene": "beach"', prompt)
+
+    def test_other_objects_are_still_rejected(self) -> None:
+        from video_captioning.inference import format_json_for_prompt
+
+        with self.assertRaises(TypeError):
+            format_json_for_prompt({"x": object()})
+
+
 if __name__ == "__main__":
     unittest.main()

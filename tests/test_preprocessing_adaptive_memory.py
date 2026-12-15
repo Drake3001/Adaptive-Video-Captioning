@@ -113,11 +113,38 @@ class AdaptiveMemoryTests(unittest.TestCase):
 
     def test_quiet_long_video_does_not_keep_background_images(self) -> None:
         reader = TrackingReader(self.LONG)
-        # Only the first frame changes; ~1,800 background candidates follow.
+        # Only the first frame changes. With context_frames=0 the ~1,800 unremarkable
+        # frames are not background candidates, so they neither hold images nor
+        # force a second decoding pass.
         result = _sample(reader, lambda i: i == 0, max_frames=32, context_frames=0, seed=1)
         self.assertLessEqual(reader.peak_alive, self.BOUND)
         self.assertEqual([f.index for f in result.frames], list(range(PADDING + 1)))
-        self.assertEqual(reader.passes, 2)
+        self.assertEqual(reader.passes, 1)
+        self.assertEqual(reader.closed, [True])
+
+    def test_without_context_frames_padding_is_kept_in_one_pass(self) -> None:
+        reader = TrackingReader(self.LONG)
+        change = 9_000
+        result = _sample(reader, lambda i: i in (0, change), max_frames=64, context_frames=0, seed=1)
+        expected = sorted(_padded([0, change], self.LONG))
+        self.assertEqual([f.index for f in result.frames], expected)
+        self.assertEqual(reader.passes, 1)
+        self.assertLessEqual(reader.peak_alive, 64 + PADDING + 2)
+        for frame in result.frames:
+            self.assertEqual(int(frame.image[0, 0, 0]), frame.index % 251)
+
+    def test_context_frames_zero_matches_the_previous_selection(self) -> None:
+        # Background candidates are never selected with context_frames=0, so not
+        # collecting them must not change which frames are chosen.
+        scores = [random.Random(9).random() for _ in range(3000)]
+        flags = lambda i: i % 40 == 0  # noqa: E731
+        with patch(
+            "video_captioning.preprocessing.sampling.adaptive.BACKGROUND_PROBABILITY", 0.0
+        ):
+            reference = _sample(TrackingReader(3000), flags, scores,
+                                max_frames=50, context_frames=0, seed=7)
+        result = _sample(TrackingReader(3000), flags, scores, max_frames=50, context_frames=0, seed=7)
+        self.assertEqual([f.index for f in result.frames], [f.index for f in reference.frames])
 
     def test_context_frames_come_from_background_within_the_bound(self) -> None:
         reader = TrackingReader(self.LONG)
@@ -225,6 +252,45 @@ class FFmpegShutdownTests(unittest.TestCase):
         proc.wait.side_effect = [subprocess.TimeoutExpired("ffmpeg", 5), -9]
         self.assertEqual(ffmpeg_module._stop(proc, early=False), -9)
         proc.kill.assert_called_once_with()
+
+    def test_stop_close_error_still_kills_and_reaps(self) -> None:
+        for early in (False, True):
+            with self.subTest(early=early):
+                proc = Mock()
+                proc.stdout.close.side_effect = OSError("broken pipe")
+                proc.wait.return_value = -9
+                self.assertEqual(ffmpeg_module._stop(proc, early=early), -9)
+                proc.kill.assert_called_once_with()
+                proc.wait.assert_called_once_with(timeout=ffmpeg_module.EXIT_TIMEOUT_SEC)
+
+    def _failing_close_proc(self, reads) -> Mock:
+        proc = Mock()
+        proc.stdout.read.side_effect = reads
+        proc.stdout.close.side_effect = OSError("close failed")
+        proc.wait.return_value = -9
+        return proc
+
+    def _frames(self, proc: Mock):
+        meta = VideoMetadata(path="v", duration_sec=1, fps=10.0, frame_count=10, width=2, height=2)
+        self.enterContext(patch.object(ffmpeg_module, "ensure_ffmpeg", return_value=("ffmpeg", "ffprobe")))
+        self.enterContext(patch.object(ffmpeg_module.subprocess, "Popen", return_value=proc))
+        return FFmpegReader().iter_frames(Path("v.mp4"), max_dim=2, metadata=meta)
+
+    def test_close_error_does_not_mask_the_original_exception(self) -> None:
+        proc = self._failing_close_proc([b"\x00" * 12, ValueError("read failed")])
+        frames = self._frames(proc)
+        with self.assertRaisesRegex(ValueError, "read failed"):
+            list(frames)
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=ffmpeg_module.EXIT_TIMEOUT_SEC)
+
+    def test_close_error_on_early_stop_is_not_raised(self) -> None:
+        proc = self._failing_close_proc([b"\x00" * 12] * 3)
+        frames = self._frames(proc)
+        next(frames)
+        frames.close()  # must not raise OSError
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=ffmpeg_module.EXIT_TIMEOUT_SEC)
 
     def test_stop_does_not_kill_a_process_that_exits(self) -> None:
         proc = Mock()

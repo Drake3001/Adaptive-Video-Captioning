@@ -55,15 +55,52 @@ class CaptionClientScopeTests(unittest.TestCase):
         self.assertEqual(captioner._styles["formal"].model.config.provider, "fireworks")
         self.assertEqual(run.await_args.kwargs["analyzer"].model.config.provider, "fireworks")
 
-    def test_requested_style_on_a_provider_without_key_still_fails(self) -> None:
+    def test_requested_style_on_a_provider_without_key_fails_without_processing(self) -> None:
         data = {**FORMAL_ON_FIREWORKS}
         data["inference"] = {**data["inference"], "captions": {
             **data["inference"]["captions"], "styles": ["formal"],
         }}
         cfg = PipelineConfig.model_validate(data)
+        run = AsyncMock()
+        with (
+            patch("video_captioning.inference.config.ModelSettings.load",
+                  return_value=_settings_with(fireworks_api_key="fw-test-key")),
+            patch.object(application, "run_workflow_tasks", run),
+        ):
+            results = asyncio.run(application.caption_videos(
+                cfg,
+                [VideoTask(task_id="v1", video_url="https://example.test/a.mp4")],
+                videos_dir=Path("videos"),
+            ))
 
+        run.assert_not_awaited()  # no download, preprocessing or analysis
+        self.assertEqual(results[0].status, "failed")
+        self.assertIn("ModelConfigError: Missing API key", results[0].captions[0].error)
+        self.assertIn("OPENROUTER_API_KEY", results[0].captions[0].error)
+
+    def test_style_without_key_does_not_block_other_styles_or_tasks(self) -> None:
+        data = {**FORMAL_ON_FIREWORKS}
+        data["inference"] = {**data["inference"], "captions": {
+            **data["inference"]["captions"],
+            "styles": {"formal": {"provider": "fireworks", "model": "fw-llm"}, "sarcastic": {}},
+        }}
+        cfg = PipelineConfig.model_validate(data)
+
+        run = self._caption(cfg, _settings_with(fireworks_api_key="fw-test-key"))
+
+        kwargs = run.await_args.kwargs
+        self.assertEqual(kwargs["captioner"].styles, ["formal"])
+        self.assertEqual(list(kwargs["unavailable_styles"]), ["sarcastic"])
+        self.assertTrue(kwargs["unavailable_styles"]["sarcastic"].startswith("ModelConfigError:"))
+
+    def test_analysis_model_config_error_still_stops_the_run(self) -> None:
+        data = {**FORMAL_ON_FIREWORKS}
+        data["inference"] = {**data["inference"], "captions": {
+            **data["inference"]["captions"], "styles": ["formal"],
+        }}
+        cfg = PipelineConfig.model_validate(data)  # formal on openrouter, analysis on fireworks
         with self.assertRaises(ModelConfigError):
-            self._caption(cfg, _settings_with(fireworks_api_key="fw-test-key"))
+            self._caption(cfg, _settings_with(openrouter_api_key="or-test-key"))
 
 
 class ClientLifecycleTests(unittest.TestCase):

@@ -49,5 +49,21 @@ class PromptLoaderTests(unittest.TestCase):
             load_prompt("does_not_exist")
 
 
+
+class FramesModePromptTests(unittest.TestCase):
+    def test_prompts_used_in_frames_mode_do_not_describe_a_grid(self) -> None:
+        import re
+
+        from video_captioning.inference import analysis_prompt_name
+
+        for name in list_prompt_names():
+            used = analysis_prompt_name(name, "frames")
+            with self.subTest(prompt=name, used=used):
+                prompt = load_prompt(used)
+                # ``grid_artifacts_ignored`` is a schema field name, not an instruction.
+                text = (prompt.system + prompt.user).replace("grid_artifacts_ignored", "")
+                self.assertIsNone(re.search(r"(?i)\bgrids?\b|left-to-right", text))
+
+
 if __name__ == "__main__":
     unittest.main()

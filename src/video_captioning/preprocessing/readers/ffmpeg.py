@@ -164,7 +164,12 @@ def _stop(proc: subprocess.Popen[bytes], *, early: bool) -> int | None:
     process could not be reaped in time; it is then left to the OS.
     """
     if proc.stdout is not None:
-        proc.stdout.close()
+        try:
+            proc.stdout.close()
+        except OSError:
+            # A failed close must neither replace the consumer's exception nor
+            # skip reaping; the pipe is gone either way. Treat it as an early stop.
+            early = True
     if not early:
         try:
             return proc.wait(timeout=EXIT_TIMEOUT_SEC)

@@ -33,8 +33,9 @@ time shift): the average joins nearby activity, while the raw part keeps a
 single strong impulse visible at any frame rate and its maximum on its own
 frame.
 
-This module only scores. It is not used by the default ``adaptive`` method,
-which keeps its own change detector, so that method pays nothing for it.
+This module only scores. It runs only with ``sampling.allocation.method:
+proportional``; the default ``gaussian`` allocation keeps its own change
+detector and pays nothing for it.
 """
 
 from __future__ import annotations

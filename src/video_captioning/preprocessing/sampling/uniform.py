@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from contextlib import closing
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from video_captioning.preprocessing.config import PreprocessingConfig
 from video_captioning.preprocessing.readers.opencv import OpenCVReader
 from video_captioning.preprocessing.sampling.types import SampledFrames
 from video_captioning.preprocessing.types import Frame, PreprocessingError, VideoMetadata
+
+# Imported for annotations only: the config module imports the sampling package.
+if TYPE_CHECKING:
+    from video_captioning.preprocessing.config import PreprocessingConfig
 
 
 def _effective_fps(metadata: VideoMetadata) -> float:

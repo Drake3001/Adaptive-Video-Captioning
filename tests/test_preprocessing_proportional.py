@@ -367,6 +367,54 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(_allocate(_signal(activity), 2, 0), [18, 30])
 
 
+class TieAndSpacingRegressionTests(unittest.TestCase):
+    """Cases reproduced in the review of 975d96a."""
+
+    def test_tiny_difference_does_not_break_a_tie(self) -> None:
+        times = np.arange(128 * 30) / 30  # 128 s at 30 FPS
+        constant = np.full(times.size, 0.5)
+        perturbed = constant.copy()
+        perturbed[:90] += 1e-12  # first three windows, far below the tolerance
+        for name, activity in (("constant", constant), ("perturbed", perturbed)):
+            with self.subTest(signal=name):
+                self.assertEqual(_allocate(Signal(times, activity), 3, 0), [630, 1920, 3180])
+
+    def test_apportion_groups_ties_relative_to_the_leader(self) -> None:
+        capacity = np.full(128, 30)
+        expected = apportion(3, np.ones(128), capacity)
+        rng = np.random.default_rng(3)
+        for case in range(50):
+            weights = 1.0 + rng.uniform(-1e-9, 1e-9, 128)  # all within the tolerance
+            with self.subTest(case=case):
+                np.testing.assert_array_equal(apportion(3, weights, capacity), expected)
+        # A real difference above the tolerance still decides.
+        weights = np.ones(128)
+        weights[100] = 1.0 + 1e-3
+        self.assertEqual(apportion(1, weights, capacity).argmax(), 100)
+
+    def test_uniform_always_advances_and_checks_real_differences(self) -> None:
+        uniform = proportional_module._uniform
+        self.assertEqual(uniform(np.array([0.0, 1.0]), 3, 5e-10), [0, 1])
+        self.assertEqual(uniform(np.array([1e8, 1e8 + 0.25]), 2, 0.250000005), [0])
+        self.assertEqual(uniform(np.array([1e8, 1e8 + 0.25]), 2, 0.25), [0, 1])
+        self.assertEqual(uniform(np.array([2.0, 2.0, 2.0]), 5, 0.0), [0, 1, 2])
+
+    def test_uniform_matches_brute_force_with_large_offsets_and_tiny_spacing(self) -> None:
+        rng = np.random.default_rng(11)
+        for case in range(300):
+            count = int(rng.integers(1, 10))
+            offset = float(rng.choice([0.0, 1e8]))
+            times = offset + np.sort(np.round(rng.uniform(0, 2, count), 2))
+            spacing = float(rng.choice([0.0, 5e-10, 0.25, 0.250000005, 0.5]))
+            budget = int(rng.integers(1, 12))
+            with self.subTest(case=case, offset=offset, spacing=spacing, budget=budget):
+                signal = Signal(times, np.zeros(count))
+                result = _allocate(signal, budget, 0, min_interval_seconds=spacing)
+                self.assertEqual(len(result), min(budget, _max_spaced(times, spacing)))
+                gaps = np.diff(times[result])
+                self.assertTrue(np.all(gaps >= spacing - 1e-9), gaps)
+
+
 class PropertyTests(unittest.TestCase):
     def test_contract_spacing_determinism_and_fill(self) -> None:
         rng = np.random.default_rng(42)

@@ -16,9 +16,9 @@ context frames:
    largest-remainder method, never above a window's capacity (its active
    frames, and how many fit at ``min_interval_seconds`` apart). What a window
    cannot take goes to the other windows that still can, by weight. Leftover
-   slots go to larger remainders, then larger weights; windows still tied
-   (equal within :data:`TIE_TOLERANCE`, as with constant activity) are taken
-   evenly spread over time, so a constant video is covered from start to end
+   slots go to larger remainders, then larger relative weights; windows still
+   tied (within :data:`TIE_TOLERANCE` of the largest value of their group, as
+   with constant activity) are taken evenly spread over time, so a constant video is covered from start to end
    instead of from its first windows.
 2. In every window the strongest frames are taken (ties: earlier frame),
    keeping all selected frames at least ``min_interval_seconds`` apart, across
@@ -42,13 +42,20 @@ without duplicates. Everything works on compact arrays of the frames and of
 the windows that contain frames, never on images; empty stretches of time do
 not allocate memory, and every loop places a frame or retires a window or gap,
 so it always ends.
+
+Known limits (greedy, by design): on a very irregular time axis (large gaps
+or bursts of near-equal timestamps) window capacities are estimated from the
+span of a window's frames, so a window may get a slot it cannot use; the slot
+then goes to the gaps. With an extreme ``alpha`` (hundreds) weak windows
+underflow to weight 0 and get no active frames, which is the intended limit
+of a sharper split but leaves them only to context frames.
 """
 
 from __future__ import annotations
 
 import heapq
 import math
-from bisect import bisect_left, insort
+from bisect import bisect_left, bisect_right, insort
 from typing import NamedTuple, Protocol
 
 import numpy as np
@@ -259,7 +266,8 @@ class _Selection:
 
 
 TIE_TOLERANCE = 1e-6
-"""Remainders, and weights relative to the largest, closer than this are equal."""
+"""Remainders, and weights relative to the largest, within this of the largest
+value of their tie group are equal."""
 
 
 def apportion(total: int, weights: np.ndarray, capacity: np.ndarray) -> np.ndarray:
@@ -300,30 +308,42 @@ def apportion(total: int, weights: np.ndarray, capacity: np.ndarray) -> np.ndarr
 def _largest_remainders(
     positions: np.ndarray, remainders: np.ndarray, weights: np.ndarray, count: int
 ) -> np.ndarray:
-    """``count`` positions by remainder, then weight; a tie group that only
-    partly fits contributes members evenly spread over its time order."""
-    remainder_key = np.round(remainders / TIE_TOLERANCE)
-    weight_key = np.round(weights / weights.max() / TIE_TOLERANCE)
-    order = np.lexsort((positions, -weight_key, -remainder_key))
+    """``count`` positions by remainder, then relative weight; a tie group that
+    only partly fits contributes members evenly spread over its time order.
+
+    Ties are grouped on the sorted values relative to the group's leader (the
+    largest value): everything within :data:`TIE_TOLERANCE` below it is tied.
+    Unlike rounding to fixed buckets, a change far below the tolerance can never
+    move a value across a bucket border and break a tie."""
+    relative = weights / weights.max()
+    by_remainder = np.lexsort((positions, -remainders))
     chosen: list[int] = []
-    start = 0
-    while len(chosen) < count:
-        stop = start + 1
-        while (
-            stop < order.size
-            and remainder_key[order[stop]] == remainder_key[order[start]]
-            and weight_key[order[stop]] == weight_key[order[start]]
-        ):
-            stop += 1
-        group = order[start:stop]  # in time order (positions ascending)
-        need = count - len(chosen)
-        if group.size <= need:
-            chosen.extend(positions[group].tolist())
-        else:
-            picks = np.floor((np.arange(need) + 0.5) * group.size / need).astype(np.int64)
-            chosen.extend(positions[group[picks]].tolist())
-        start = stop
+    for group in _tie_groups(by_remainder, remainders):
+        by_weight = group[np.lexsort((positions[group], -relative[group]))]
+        for tied in _tie_groups(by_weight, relative):
+            tied = tied[np.argsort(positions[tied], kind="stable")]  # time order
+            need = count - len(chosen)
+            if tied.size <= need:
+                chosen.extend(positions[tied].tolist())
+            else:
+                picks = np.floor((np.arange(need) + 0.5) * tied.size / need).astype(np.int64)
+                chosen.extend(positions[tied[picks]].tolist())
+            if len(chosen) >= count:
+                return np.asarray(chosen, dtype=np.int64)
     return np.asarray(chosen, dtype=np.int64)
+
+
+def _tie_groups(order: np.ndarray, values: np.ndarray):
+    """Split ``order`` (sorted by ``values``, largest first) into runs whose
+    values are within :data:`TIE_TOLERANCE` of the run's first value."""
+    start = 0
+    while start < order.size:
+        leader = values[order[start]]
+        stop = start + 1
+        while stop < order.size and leader - values[order[stop]] <= TIE_TOLERANCE:
+            stop += 1
+        yield order[start:stop]
+        start = stop
 
 
 def _fill_windows(windows: _Windows, activity: np.ndarray, slots: int, selected: _Selection) -> int:
@@ -428,45 +448,50 @@ def _uniform(times: np.ndarray, total: int, spacing: float) -> list[int]:
     that count, the latest index each pick may take so that the remaining
     picks still fit is computed backwards from the end; every pick is then the
     frame nearest to its target between the earliest index the spacing allows
-    and that latest index. Each step is a binary search, so the cost is
-    O(count * log N).
+    and that latest index. Picks always advance by at least one index (so at
+    most ``N`` frames, no repeats) and the spacing is checked on the actual
+    time differences, not on ``t + spacing``, which large timestamps round.
+    Each step is a binary search, so the cost is O(count * log N).
     """
     n = times.size
+    total = min(total, n)
     if n == 0 or total <= 0:
         return []
     limit = spacing - _EPS
 
-    if spacing <= 0:
-        count = min(total, n)  # without spacing every frame can be its own pick
-    else:
-        count, index = 1, 0
-        while count < total:
-            index = int(np.searchsorted(times, times[index] + limit, side="left"))
-            if index >= n:
-                break
-            count += 1
+    count, index = 1, 0
+    while count < total:
+        index = _next_fitting(times, index, limit)
+        if index >= n:
+            break
+        count += 1
 
     latest = np.empty(count, dtype=np.int64)
     latest[-1] = n - 1
     for j in range(count - 2, -1, -1):
-        if spacing <= 0:
-            latest[j] = latest[j + 1] - 1
-        else:
-            latest[j] = int(np.searchsorted(times, times[latest[j + 1]] - limit, side="right")) - 1
+        latest[j] = _previous_fitting(times, int(latest[j + 1]), limit)
 
     first, last = float(times[0]), float(times[-1])
     targets = first + (np.arange(count) + 0.5) * ((last - first) / count)
     picks: list[int] = []
     for j, target in enumerate(targets):
-        if not picks:
-            low = 0
-        elif spacing <= 0:
-            low = picks[-1] + 1
-        else:
-            low = int(np.searchsorted(times, times[picks[-1]] + limit, side="left"))
+        low = 0 if not picks else _next_fitting(times, picks[-1], limit)
         high = int(latest[j])  # low <= high: the backward pass proves it is feasible
         pos = min(max(int(np.searchsorted(times, target, side="left")), low), high)
         if pos > low and target - times[pos - 1] <= times[pos] - target:
             pos -= 1
         picks.append(pos)
     return picks
+
+
+def _next_fitting(times: np.ndarray, index: int, limit: float) -> int:
+    """The first index after ``index`` at least ``limit`` later (``N`` if none)."""
+    start = float(times[index])
+    return bisect_left(times, limit, lo=index + 1, key=lambda t: float(t) - start)
+
+
+def _previous_fitting(times: np.ndarray, index: int, limit: float) -> int:
+    """The last index before ``index`` at least ``limit`` earlier (-1 if none)."""
+    end = float(times[index])
+    # end - t >= limit  <=>  t - end <= -limit (float subtraction is sign-symmetric)
+    return bisect_right(times, -limit, lo=0, hi=index, key=lambda t: float(t) - end) - 1

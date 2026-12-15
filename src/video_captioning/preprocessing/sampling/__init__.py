@@ -1,10 +1,10 @@
 """Frame selection: fixed-rate ``uniform`` (OpenCV) or change-based ``adaptive`` (FFmpeg).
 
 Adaptive sampling is split into streaming scoring and budget allocation on
-lightweight per-frame metadata (``allocation``). ``activity`` provides the
-per-frame activity signal and ``proportional`` the allocator that spreads a
-frame budget over time by that signal; neither is used by the default
-``adaptive`` method yet.
+lightweight per-frame metadata (``allocation``). The default ``gaussian``
+allocation uses the change detector; with ``sampling.allocation.method:
+proportional``, ``activity`` provides the per-frame activity signal and
+``proportional`` the allocator that spreads a frame budget over time by it.
 """
 
 from video_captioning.preprocessing.sampling.activity import (

@@ -21,7 +21,8 @@ class VideoProcessor:
     """Read -> sample -> (prune) -> encode, configured by :class:`PreprocessingConfig`.
 
     Needs no API keys or network access. ``uniform`` sampling uses OpenCV; ``adaptive``
-    sampling needs ``ffmpeg`` and ``ffprobe`` on ``PATH``. Samplers and the pruner can
+    sampling (``gaussian`` or ``proportional`` allocation, both in at most two
+    decoding passes) needs ``ffmpeg`` and ``ffprobe`` on ``PATH``. Samplers and the pruner can
     be injected, e.g. to use fake readers in tests.
     """
 
@@ -59,6 +60,9 @@ class VideoProcessor:
             "preprocessing_started",
             task_id=task_id,
             method=config.sampling.method,
+            allocation=(
+                config.sampling.allocation.method if config.sampling.method == "adaptive" else None
+            ),
             max_dim=config.reading.max_dim,
             max_frames=config.sampling.max_frames,
             upload_mode=config.encoding.upload_mode,

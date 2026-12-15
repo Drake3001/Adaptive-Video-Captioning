@@ -11,7 +11,7 @@ flowchart TD
     CLI --> VIDEO["Resolve video: download or use a local file"]
     VIDEO --> METHOD{"sampling.method"}
     METHOD -->|uniform| UNIFORM["OpenCV reader: fixed-rate sampling, then pruning"]
-    METHOD -->|adaptive| ADAPTIVE["FFmpeg reader: change-based selection"]
+    METHOD -->|adaptive| ADAPTIVE["FFmpeg reader: gaussian (change-based) or proportional (activity) allocation"]
     UNIFORM --> IMAGES["Encoding: JPEG grids or frames + metadata"]
     ADAPTIVE --> IMAGES
     PROMPTS["Packaged Markdown prompts"] --> VLM["VLM: structured visual analysis"]
@@ -38,7 +38,7 @@ All implementation code is in `src/video_captioning/`.
 | `io/` | JSON input and output, video download and local lookup, report viewer and optional Drive upload |
 | `preprocessing/` | Public API: `PreprocessingConfig` (`reading`, `sampling`, `pruning`, `encoding`), `VideoProcessor(config).process(path)` and the picklable `process_video`; needs no API keys |
 | `preprocessing/readers/` | `OpenCVReader` (seek or sequential decoding) and `FFmpegReader` (streaming pipe, ffprobe metadata; the process is killed and reaped with bounded waiting when a consumer stops early); both scale frames to `reading.max_dim` and are closed deterministically by the samplers |
-| `preprocessing/sampling/` | `UniformSampler` (fixed rate) and `AdaptiveSampler` (visual-change detector, padding, context frames, optional seed; images bounded by `max_frames` via an optional second decoding pass). Scoring and allocation are separate: the streaming scan produces lightweight per-frame marks and `allocation.py` (`GaussianAllocator` behind the `FrameAllocator` contract: chronological unique indices within `max_frames`) chooses indices without images, FFmpeg or OpenCV. `activity.py` scores per-frame activity (P95 EMA motion + Laplacian structure; frames are recognised as active on an absolute scale, their strength comes from a robust P5–P95 normalisation; raw value mixed with centred smoothing). `proportional.py` (`ProportionalAllocator`) splits a finite budget over fixed time windows by `S = 0.7·mean + 0.3·max` activity (largest remainders, window capacity, redistribution), takes each window's strongest frames at least `min_interval_seconds` apart, then places context frames in the largest gaps; static input is covered uniformly. Neither is wired into the sampler or YAML yet; the default method does not compute them |
+| `preprocessing/sampling/` | `UniformSampler` (fixed rate) and `AdaptiveSampler` (visual-change detector, padding, context frames, optional seed; images bounded by `max_frames` via an optional second decoding pass). Scoring and allocation are separate: the streaming scan produces lightweight per-frame marks and `allocation.py` (`GaussianAllocator` behind the `FrameAllocator` contract: chronological unique indices within `max_frames`) chooses indices without images, FFmpeg or OpenCV. `activity.py` scores per-frame activity (P95 EMA motion + Laplacian structure; frames are recognised as active on an absolute scale, their strength comes from a robust P5–P95 normalisation; raw value mixed with centred smoothing). `proportional.py` (`ProportionalAllocator`) splits a finite budget over fixed time windows by `S = 0.7·mean + 0.3·max` activity (largest remainders, window capacity, redistribution), takes each window's strongest frames at least `min_interval_seconds` apart, then places context frames in the largest gaps; static input is covered uniformly. Both are used by `AdaptiveSampler` only with `sampling.allocation.method: proportional` (pass 1 scores every frame and keeps images only while the video fits `max_frames`; pass 2 decodes just the selection); the default `gaussian` allocation does not compute them |
 | `preprocessing/pruning.py`, `preprocessing/encoding.py` | Mean absolute-difference pruning (uniform only); shared JPEG grid/frame encoding |
 | `inference/` | Public API for model access. `VideoAnalyzer` (grid or frames messages, frames prompt variant, JSON parsing, validation to `VideoAnalysis`) and `Captioner` (style templates, per-style model and temperature); both depend only on the `ChatModel` protocol |
 | `inference/client.py`, `config.py`, `settings.py` | The only `openai` SDK client code (`AsyncChatClient`/`ChatClient`, closable); provider resolution; `ModelSettings` (pydantic-settings, keys as `SecretStr`) from the environment / `credentials/.env` |
@@ -59,8 +59,11 @@ Dependencies point one way: `cli` → `workflow` → `config`, `io`;
    an existing file in `videos_dir`. Its local name is the task ID plus the
    lowercased URL path extension, or `.mp4` if no extension is present.
 2. `uniform` sampling reads frames at a target rate with OpenCV and prunes
-   visually similar frames. `adaptive` sampling streams frames from FFmpeg,
-   selects frames near changes and samples background context; its selection
+   visually similar frames. `adaptive` sampling streams frames from FFmpeg;
+   with the default `gaussian` allocation it selects frames near changes and
+   samples background context; with `proportional` allocation it spreads the
+   budget over time in proportion to per-frame activity, deterministically.
+   The `gaussian` selection
    varies between runs unless `sampling.seed` is set (a seed makes runs of the
    same package version repeatable; it does not reproduce older versions,
    whose selection could contain duplicate frames). Both methods

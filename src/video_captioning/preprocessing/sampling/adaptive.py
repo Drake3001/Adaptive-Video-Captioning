@@ -1,6 +1,10 @@
-"""Change-based sampling with FFmpeg, in at most two streaming passes.
+"""Adaptive sampling with FFmpeg, in at most two streaming passes.
 
-Scoring and allocation are separate steps. The streaming scan marks frames
+Scoring and allocation are separate steps. ``sampling.allocation.method``
+chooses the pair: ``gaussian`` (default, described first) or ``proportional``
+(see the end of this docstring).
+
+Gaussian: The streaming scan marks frames
 where the change detector fires together with ``PADDING`` frames before and
 after them ("important"); about 10 % of the remaining frames become background
 candidates (none with ``context_frames: 0``, so no background images are held
@@ -29,6 +33,21 @@ alive at a time regardless of video length, at the price of decoding long or
 busy videos up to twice. With ``max_frames: null`` every important frame is
 selected anyway, so pass 1 keeps all candidate images (as before) and memory
 grows with the number of candidates.
+
+Proportional (``sampling.allocation.method: proportional``): pass 1 feeds
+every decoded frame, in order, to
+:class:`~video_captioning.preprocessing.sampling.activity.ActivityScorer`
+(``sampling.scoring``), which keeps two small greyscale averages and two
+floats per frame (O(N) metadata, no images). While the number of decoded
+frames still fits ``max_frames`` (always finite here), the frames themselves
+are kept too, so a short video is decoded once; the first frame past the
+budget drops them all. The
+:class:`~video_captioning.preprocessing.sampling.proportional.ProportionalAllocator`
+then chooses indices from the activity timeline alone, and pass 2 (the same
+:meth:`AdaptiveSampler._decode_selected` as above) decodes only the selected
+frames. At most ``max_frames + 1`` full images are alive at a time; the
+scorer adds a small downscaled working set (``scoring.max_dim``). It is
+deterministic, so ``seed`` is not used, and the change detector is not run.
 """
 
 from __future__ import annotations
@@ -38,10 +57,10 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from video_captioning.preprocessing.config import PreprocessingConfig
 from video_captioning.preprocessing.readers.ffmpeg import FFmpegReader
 from video_captioning.preprocessing.sampling.allocation import (
     AllocationBudget,
@@ -52,9 +71,22 @@ from video_captioning.preprocessing.sampling.allocation import (
     SamplingRandom,
     check_allocation,
 )
+from video_captioning.preprocessing.sampling.activity import (
+    ActivityScorer,
+    ActivityScoringConfig,
+    ActivityTimeline,
+)
 from video_captioning.preprocessing.sampling.change_detector import DetectorState
+from video_captioning.preprocessing.sampling.proportional import (
+    ProportionalAllocationConfig,
+    ProportionalAllocator,
+)
 from video_captioning.preprocessing.sampling.types import SampledFrames
 from video_captioning.preprocessing.types import Frame, PreprocessingError, VideoMetadata
+
+# Imported for annotations only: the config module imports the sampling package.
+if TYPE_CHECKING:
+    from video_captioning.preprocessing.config import PreprocessingConfig
 
 PADDING = 15
 """Frames kept before and after every detected change."""
@@ -74,12 +106,27 @@ class _Scan:
     """Images of all candidates, or ``None`` when they did not fit the budget."""
 
 
+@dataclass
+class _ActivityScan:
+    timeline: ActivityTimeline
+    images: dict[int, np.ndarray] | None
+    """Every decoded frame, or ``None`` when the video has more than the budget."""
+
+
 def _effective_fps(fps: float, duration: float, frame_count: int) -> float:
     if fps > 0:
         return fps
     if duration > 0 and frame_count > 0:
         return frame_count / duration
     return FALLBACK_FPS
+
+
+def _decoded_metadata(metadata: VideoMetadata, decoded: int, native_fps: float) -> VideoMetadata:
+    """Frame count from the decoder; duration from it too when the probe had none."""
+    duration = metadata.duration_sec
+    if duration <= 0 and native_fps > 0:
+        duration = decoded / native_fps
+    return metadata.model_copy(update={"duration_sec": duration, "frame_count": decoded})
 
 
 class AdaptiveSampler:
@@ -89,12 +136,25 @@ class AdaptiveSampler:
         *,
         detector_factory: Callable[[], DetectorState] = DetectorState,
         allocator: FrameAllocator[GaussianCandidates] | None = None,
+        scorer_factory: Callable[[float, ActivityScoringConfig], ActivityScorer] = ActivityScorer,
+        proportional_factory: Callable[
+            [ProportionalAllocationConfig], FrameAllocator[ActivityTimeline]
+        ] = ProportionalAllocator,
     ) -> None:
+        """``allocator`` serves ``gaussian``; ``proportional`` builds its allocator
+        and scorer per call from the configuration with the two factories."""
         self.reader = reader or FFmpegReader()
         self.detector_factory = detector_factory
         self.allocator = allocator or GaussianAllocator()
+        self.scorer_factory = scorer_factory
+        self.proportional_factory = proportional_factory
 
     def sample(self, video_path: Path, config: PreprocessingConfig) -> SampledFrames:
+        if config.sampling.allocation.method == "proportional":
+            return self._sample_proportional(video_path, config)
+        return self._sample_gaussian(video_path, config)
+
+    def _sample_gaussian(self, video_path: Path, config: PreprocessingConfig) -> SampledFrames:
         randomness = SamplingRandom.from_seed(config.sampling.seed)
         max_frames = config.sampling.max_frames
 
@@ -106,10 +166,8 @@ class AdaptiveSampler:
         if scan.decoded == 0:
             raise PreprocessingError(f"No frames could be extracted from {video_path}")
 
+        metadata = _decoded_metadata(metadata, scan.decoded, native_fps)
         duration = metadata.duration_sec
-        if duration <= 0 and native_fps > 0:
-            duration = scan.decoded / native_fps
-        metadata = metadata.model_copy(update={"duration_sec": duration, "frame_count": scan.decoded})
 
         marks = {mark.index: mark for mark in (*scan.background, *scan.important)}
         budget = AllocationBudget(max_frames, config.sampling.context_frames)
@@ -128,6 +186,67 @@ class AdaptiveSampler:
             for mark in selected
         ]
         return SampledFrames(metadata=metadata, frames=frames)
+
+    def _sample_proportional(self, video_path: Path, config: PreprocessingConfig) -> SampledFrames:
+        sampling = config.sampling
+        if sampling.max_frames is None:  # the config validator rejects this already
+            raise PreprocessingError("proportional allocation needs a finite max_frames")
+        budget = AllocationBudget(sampling.max_frames, sampling.context_frames)
+
+        metadata = self.reader.probe(video_path)
+        native_fps = _effective_fps(metadata.fps, metadata.duration_sec, metadata.frame_count)
+        scan = self._scan_activity(video_path, config, metadata, native_fps, budget.max_frames)
+        timeline = scan.timeline
+        if len(timeline) == 0:
+            raise PreprocessingError(f"No frames could be extracted from {video_path}")
+        metadata = _decoded_metadata(metadata, len(timeline), native_fps)
+
+        allocator = self.proportional_factory(sampling.allocation)
+        indices = allocator.allocate(timeline, budget, SamplingRandom.from_seed(None))
+        selected = check_allocation(indices, budget, range(len(timeline)))
+        if not selected:
+            raise PreprocessingError("No frames selected for grid.")
+        marks = [
+            FrameMark(
+                index=index,
+                timestamp=float(timeline.timestamps[index]),
+                score=float(timeline.activity[index]),
+            )
+            for index in selected
+        ]
+
+        images = scan.images
+        if images is None:
+            images = self._decode_selected(video_path, config, metadata, marks)
+        frames = [
+            Frame(index=mark.index, timestamp=mark.timestamp, image=images[mark.index], score=mark.score)
+            for mark in marks
+        ]
+        return SampledFrames(metadata=metadata, frames=frames)
+
+    def _scan_activity(
+        self,
+        video_path: Path,
+        config: PreprocessingConfig,
+        metadata: VideoMetadata,
+        native_fps: float,
+        image_budget: int,
+    ) -> _ActivityScan:
+        """Pass 1 for ``proportional``: activity of every frame; the frames
+        themselves only while all of them fit ``image_budget``."""
+        scorer = self.scorer_factory(native_fps, config.sampling.scoring_config)
+        images: dict[int, np.ndarray] | None = {}
+        frames = self.reader.iter_frames(video_path, max_dim=config.reading.max_dim, metadata=metadata)
+        with closing(frames):
+            for index, image in enumerate(frames):
+                scorer.update(image)
+                if images is not None:
+                    if index < image_budget:
+                        images[index] = image
+                    else:
+                        images = None  # longer than the budget: decode the selection again
+                del image
+        return _ActivityScan(timeline=scorer.finish(), images=images)
 
     def _scan(
         self,

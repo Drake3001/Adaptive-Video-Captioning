@@ -9,7 +9,9 @@ Needs no API keys. See :mod:`video_captioning.preprocessing.config` for the sett
 
 from video_captioning.preprocessing.config import (
     EncodingConfig,
+    GaussianAllocation,
     PreprocessingConfig,
+    ProportionalAllocation,
     PruningConfig,
     ReadingConfig,
     SamplingConfig,
@@ -36,11 +38,13 @@ __all__ = [
     "FFmpegReader",
     "Frame",
     "FramePruner",
+    "GaussianAllocation",
     "GridImage",
     "OpenCVReader",
     "PreprocessedVideo",
     "PreprocessingConfig",
     "PreprocessingError",
+    "ProportionalAllocation",
     "PruningConfig",
     "ReadingConfig",
     "SampledFrames",

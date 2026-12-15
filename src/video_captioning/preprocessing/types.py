@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from video_captioning.preprocessing.config import UploadMode
 from video_captioning.schemas import VideoMetadata
+
+# Imported for annotations only: the config module imports the sampling package.
+if TYPE_CHECKING:
+    from video_captioning.preprocessing.config import UploadMode
 
 __all__ = [
     "Frame",

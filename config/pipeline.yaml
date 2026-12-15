@@ -1,18 +1,21 @@
 input:
-  tasks: input/test.json
+  tasks: input/tasks2.json
   videos_dir: videos
-  skip_download: False
+  skip_download: True
 
 output:
-  path: output/tasks.json
+  path: output/output48_frames_shop.json
 
 pipeline:
+  strategy: smart
+  upload_mode: frames
+  context_frames: 4
   fps: 1.0
   max_dim: 512
   prune_threshold: 5.0
   grid_cols: 4
   grid_rows: 4
-  max_frames: 240
+  max_frames: 32
   concurrency:
     max_download_workers: 2
     max_preprocess_workers: null
@@ -34,9 +37,15 @@ captions:
   timeout_seconds: 60
   styles:
     formal: {}
-    sarcastic: 
-      temperature: 0.6
+    sarcastic:
+      model: x-ai/grok-4.20
+      provider: openrouter
+      temperature: 0.4
     humorous_tech:
-      temperature: 0.6
+      model: x-ai/grok-4.20
+      provider: openrouter
+      temperature: 0.4
     humorous_non_tech:
-      temperature: 0.6
+      model: x-ai/grok-4.20
+      provider: openrouter
+      temperature: 0.4

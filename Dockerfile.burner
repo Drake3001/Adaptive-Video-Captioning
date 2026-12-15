@@ -2,18 +2,18 @@
 # can run without passing -e. Do NOT use for your main public submission image.
 #
 # Build (linux/amd64):
-#   docker build -f Dockerfile.burner --platform linux/amd64 \
+#   docker buildx build --platform linux/amd64 -f Dockerfile.burner \
 #     --build-arg OPENROUTER_API_KEY="$(grep '^OPENROUTER_API_KEY=' credentials/.burner.env | cut -d= -f2-)" \
-#     -t ghcr.io/dindu/amd-track2:burner .
+#     -t ghcr.io/drake3001/amd-track2:latest --push .
 #
 # PowerShell:
 #   $key = (Get-Content credentials\.burner.env | Where-Object { $_ -match '^OPENROUTER_API_KEY=' }) -replace '^OPENROUTER_API_KEY=',''
-#   docker build -f Dockerfile.burner --platform linux/amd64 --build-arg OPENROUTER_API_KEY=$key -t ghcr.io/dindu/amd-track2:burner .
+#   docker buildx build --platform linux/amd64 -f Dockerfile.burner --build-arg OPENROUTER_API_KEY=$key -t ghcr.io/drake3001/amd-track2:latest --push .
 
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libglib2.0-0 \
+    && apt-get install -y --no-install-recommends libglib2.0-0 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

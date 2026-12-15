@@ -13,6 +13,10 @@ from model_client.prompts import load_prompt
 from workflow.async_pipeline import run_workflow_tasks
 from workflow.config import AppConfig, ModelStageConfig, load_pipeline_config
 
+FRAME_PROMPT_MAP = {
+    "detailed_chronological": "detailed_chronological_frames",
+}
+
 log = structlog.get_logger(__name__)
 
 CONTAINER_INPUT_PATH = Path("/input/tasks.json")
@@ -121,10 +125,17 @@ def _create_stage_client(model_cfg) -> Any:
     )
 
 
+def _resolve_analysis_prompt(cfg: AppConfig):
+    prompt_name = cfg.vlm.prompt
+    if cfg.pipeline.upload_mode == "frames":
+        prompt_name = FRAME_PROMPT_MAP.get(prompt_name, prompt_name)
+    return load_prompt(prompt_name)
+
+
 async def _run_workflow(cfg: AppConfig, tasks: list[dict[str, Any]], project_root: Path) -> list[dict[str, Any]]:
     vlm_client = _create_stage_client(cfg.vlm.model)
     caption_clients = _build_caption_clients(cfg)
-    analysis_prompt = load_prompt(cfg.vlm.prompt)
+    analysis_prompt = _resolve_analysis_prompt(cfg)
 
     def on_error(task: dict[str, Any], error: Exception) -> dict[str, Any]:
         task_id = task.get("task_id", "unknown")
@@ -161,46 +172,8 @@ def main(config: str = "config/pipeline.yaml") -> None:
     tasks = load_input(tasks_path)
     results = asyncio.run(_run_workflow(cfg, tasks, project_root))
 
-    for task in tasks:
-        task_id = task["task_id"]
-        video_url = task["video_url"]
-        styles = task.get("styles", [])
-        
-        log.info("processing_task", task_id=task_id)
-
-        # 1. Download Video
-        video_path = download_for_task(task_id, video_url, videos_dir=videos_dir)
-
-        # 2. Extract Grids using Pipeline 2
-        extraction_res = extract_smart_grids(video_path)
-        grids_b64 = extraction_res["grids_b64"]
-        
-        task_result = {
-            "task_id": task_id,
-            "video_url": video_url,
-            "generations": []
-        }
-
-        # 3. Prompt VLM for each style
-        for style in styles:
-            log.info("generating_style", task_id=task_id, style=style)
-            prompt = load_prompt(style)
-            
-            response = generate_from_images_base64(
-                images_base64=grids_b64,
-                system_prompt=prompt.system,
-                user_prompt=prompt.user
-            )
-            
-            task_result["generations"].append({
-                "style": style,
-                "response": response
-            })
-            
-        results.append(task_result)
-
-    output_path = save_output(results, output_dir)
-    print(f"Wrote {len(results)} task results to {output_path}")
+    _write_results(results, output_path)
+    log.info("workflow_complete", task_count=len(results), output_path=str(output_path))
 
 def cli() -> None:
     fire.Fire(main)

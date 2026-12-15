@@ -95,6 +95,28 @@ write_results(results, "output/results.json")
    whose selection could contain duplicate frames). Both methods
    return chronological timestamps, video metadata, and either base64 JPEG
    grids with grid metadata or one base64 JPEG per selected frame.
+
+   Frame times of `adaptive` sampling are presentation times on the source
+   time axis. FFmpeg decodes every source frame exactly once
+   (`-fps_mode passthrough`, so variable-frame-rate input is not padded with
+   duplicated frames) and the `showinfo` filter reports each frame's exact
+   PTS in the same decoding pass. Times are seconds since the first decoded
+   frame, so a stream with a non-zero start time still begins at 0. If every
+   time lies within half a frame period of `index / fps`, the exact
+   `index / fps` values are used, so constant-rate videos select the same
+   frames as before. Otherwise the measured times are used: the activity
+   averages follow real time (a long freeze followed by a change scores like
+   a cut), smoothing, proportional windows and `min_interval_seconds` use
+   seconds, and Gaussian peaks are placed in seconds. The second decoding
+   pass must reproduce the first pass's times or the task fails.
+
+   Limits: a frame without a PTS is placed one nominal period after the
+   previous frame, and a PTS earlier than the previous frame's time is raised
+   to it (times never decrease). Timing jitter below half a frame period is
+   ignored on constant-rate streams. `uniform` sampling (OpenCV) still uses
+   `index / fps` and is meant for constant-rate input. The Gaussian
+   `PADDING` and the background probability count frames, not seconds. Only
+   the first video stream is decoded.
 3. `VideoAnalyzer` sends grids with layout metadata or individual frames with
    timestamps. It parses the VLM response as JSON (including supported
    fenced responses) and validates it against the schema of the analysis

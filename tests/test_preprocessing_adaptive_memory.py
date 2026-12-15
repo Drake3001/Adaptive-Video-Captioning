@@ -1,5 +1,6 @@
 """Adaptive sampling keeps a bounded number of images; readers are closed deterministically."""
 
+import io
 import random
 import shutil
 import subprocess
@@ -265,6 +266,10 @@ class FFmpegShutdownTests(unittest.TestCase):
 
     def _failing_close_proc(self, reads) -> Mock:
         proc = Mock()
+        proc.stderr = io.BytesIO(
+            b"[Parsed_showinfo_1 @ 0x1] config in time_base: 1/10, frame_rate: 10/1\n"
+            + b"".join(b"[Parsed_showinfo_1 @ 0x1] n: %d pts: %d pts_time:%d\n" % (n, n, n) for n in range(3))
+        )
         proc.stdout.read.side_effect = reads
         proc.stdout.close.side_effect = OSError("close failed")
         proc.wait.return_value = -9

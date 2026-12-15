@@ -48,14 +48,26 @@ then chooses indices from the activity timeline alone, and pass 2 (the same
 frames. At most ``max_frames + 1`` full images are alive at a time; the
 scorer adds a small downscaled working set (``scoring.max_dim``). It is
 deterministic, so ``seed`` is not used, and the change detector is not run.
+
+Frame times (both allocations): the reader decodes every source frame exactly
+once (no constant-rate duplication) and reports its presentation timestamp
+from the same decoding pass. :mod:`.timing` turns those into seconds since the
+first frame; a constant-rate stream keeps the exact ``index / fps`` times. The
+times of variable-frame-rate streams are measured ones, so Gaussian peaks,
+proportional windows and ``min_interval_seconds`` all use the source time
+axis. Pass 2 must reproduce the times of pass 1 up to the last selected frame,
+otherwise it fails instead of pairing an image with another frame's time. The
+per-frame times add O(N) floats, like the activity timeline; ``PADDING`` and
+the background probability still count frames, not seconds.
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -81,6 +93,11 @@ from video_captioning.preprocessing.sampling.proportional import (
     ProportionalAllocationConfig,
     ProportionalAllocator,
 )
+from video_captioning.preprocessing.sampling.timing import (
+    PresentationClock,
+    constant_rate_times,
+    presentation_times,
+)
 from video_captioning.preprocessing.sampling.types import SampledFrames
 from video_captioning.preprocessing.types import Frame, PreprocessingError, VideoMetadata
 
@@ -104,6 +121,8 @@ class _Scan:
     decoded: int
     images: dict[int, np.ndarray] | None
     """Images of all candidates, or ``None`` when they did not fit the budget."""
+    times: np.ndarray
+    """Presentation time of every decoded frame (see :mod:`.timing`)."""
 
 
 @dataclass
@@ -111,6 +130,27 @@ class _ActivityScan:
     timeline: ActivityTimeline
     images: dict[int, np.ndarray] | None
     """Every decoded frame, or ``None`` when the video has more than the budget."""
+    clock_times: np.ndarray
+    """Unsnapped presentation times, to check the second pass against."""
+
+
+def _timed_frames(
+    reader: object, video_path: Path, config: PreprocessingConfig, metadata: VideoMetadata
+) -> Iterator[tuple[float | None, np.ndarray]]:
+    """``(pts, image)`` per decoded frame; ``pts`` is ``None`` for readers that
+    only yield images (they are treated as constant rate)."""
+    max_dim = config.reading.max_dim
+    timed = getattr(reader, "iter_timed_frames", None)
+    if timed is not None:
+        return timed(video_path, max_dim=max_dim, metadata=metadata)
+    return _untimed(reader.iter_frames(video_path, max_dim=max_dim, metadata=metadata))
+
+
+def _untimed(frames: Iterator[np.ndarray]) -> Iterator[tuple[None, np.ndarray]]:
+    with closing(frames):
+        for image in frames:
+            yield None, image
+            del image
 
 
 def _effective_fps(fps: float, duration: float, frame_count: int) -> float:
@@ -121,12 +161,13 @@ def _effective_fps(fps: float, duration: float, frame_count: int) -> float:
     return FALLBACK_FPS
 
 
-def _decoded_metadata(metadata: VideoMetadata, decoded: int, native_fps: float) -> VideoMetadata:
-    """Frame count from the decoder; duration from it too when the probe had none."""
+def _decoded_metadata(metadata: VideoMetadata, times: np.ndarray, native_fps: float) -> VideoMetadata:
+    """Frame count from the decoder; when the probe had no duration, the last
+    frame's time plus one period (``decoded / fps`` at a constant rate)."""
     duration = metadata.duration_sec
-    if duration <= 0 and native_fps > 0:
-        duration = decoded / native_fps
-    return metadata.model_copy(update={"duration_sec": duration, "frame_count": decoded})
+    if duration <= 0 and native_fps > 0 and times.size:
+        duration = float(times[-1]) + 1.0 / native_fps
+    return metadata.model_copy(update={"duration_sec": duration, "frame_count": int(times.size)})
 
 
 class AdaptiveSampler:
@@ -166,13 +207,18 @@ class AdaptiveSampler:
         if scan.decoded == 0:
             raise PreprocessingError(f"No frames could be extracted from {video_path}")
 
-        metadata = _decoded_metadata(metadata, scan.decoded, native_fps)
+        times = presentation_times(scan.times, native_fps)
+        metadata = _decoded_metadata(metadata, times, native_fps)
         duration = metadata.duration_sec
+        important, background = scan.important, scan.background
+        if constant_rate_times(scan.times, native_fps) is None:
+            important = [replace(mark, timestamp=float(times[mark.index])) for mark in important]
+            background = [replace(mark, timestamp=float(times[mark.index])) for mark in background]
 
-        marks = {mark.index: mark for mark in (*scan.background, *scan.important)}
+        marks = {mark.index: mark for mark in (*background, *important)}
         budget = AllocationBudget(max_frames, config.sampling.context_frames)
         indices = self.allocator.allocate(
-            GaussianCandidates(scan.important, scan.background, duration), budget, randomness
+            GaussianCandidates(important, background, duration), budget, randomness
         )
         selected = [marks[index] for index in check_allocation(indices, budget, marks)]
         if not selected:
@@ -180,7 +226,9 @@ class AdaptiveSampler:
 
         images = scan.images
         if images is None:
-            images = self._decode_selected(video_path, config, metadata, selected)
+            images = self._decode_selected(
+                video_path, config, metadata, selected, scan.times, native_fps
+            )
         frames = [
             Frame(index=mark.index, timestamp=mark.timestamp, image=images[mark.index], score=mark.score)
             for mark in selected
@@ -199,7 +247,7 @@ class AdaptiveSampler:
         timeline = scan.timeline
         if len(timeline) == 0:
             raise PreprocessingError(f"No frames could be extracted from {video_path}")
-        metadata = _decoded_metadata(metadata, len(timeline), native_fps)
+        metadata = _decoded_metadata(metadata, timeline.timestamps, native_fps)
 
         allocator = self.proportional_factory(sampling.allocation)
         indices = allocator.allocate(timeline, budget, SamplingRandom.from_seed(None))
@@ -217,7 +265,9 @@ class AdaptiveSampler:
 
         images = scan.images
         if images is None:
-            images = self._decode_selected(video_path, config, metadata, marks)
+            images = self._decode_selected(
+                video_path, config, metadata, marks, scan.clock_times, native_fps
+            )
         frames = [
             Frame(index=mark.index, timestamp=mark.timestamp, image=images[mark.index], score=mark.score)
             for mark in marks
@@ -235,18 +285,21 @@ class AdaptiveSampler:
         """Pass 1 for ``proportional``: activity of every frame; the frames
         themselves only while all of them fit ``image_budget``."""
         scorer = self.scorer_factory(native_fps, config.sampling.scoring_config)
+        clock = PresentationClock(native_fps)
         images: dict[int, np.ndarray] | None = {}
-        frames = self.reader.iter_frames(video_path, max_dim=config.reading.max_dim, metadata=metadata)
+        frames = _timed_frames(self.reader, video_path, config, metadata)
         with closing(frames):
-            for index, image in enumerate(frames):
-                scorer.update(image)
+            for index, (pts, image) in enumerate(frames):
+                scorer.update(image, clock.next(pts))
                 if images is not None:
                     if index < image_budget:
                         images[index] = image
                     else:
                         images = None  # longer than the budget: decode the selection again
                 del image
-        return _ActivityScan(timeline=scorer.finish(), images=images)
+        return _ActivityScan(
+            timeline=scorer.finish(), images=images, clock_times=np.asarray(clock.times)
+        )
 
     def _scan(
         self,
@@ -292,10 +345,12 @@ class AdaptiveSampler:
                 seen.add(mark.index)
                 keep(mark, image)
 
-        frames = self.reader.iter_frames(video_path, max_dim=config.reading.max_dim, metadata=metadata)
+        clock = PresentationClock(native_fps)
+        frames = _timed_frames(self.reader, video_path, config, metadata)
         with closing(frames):
-            for index, image in enumerate(frames):
+            for index, (pts, image) in enumerate(frames):
                 decoded = index + 1
+                clock.next(pts)
                 is_important, score = detector.process_frame(image)
                 mark = FrameMark(index=index, timestamp=index / native_fps, score=score)
 
@@ -318,7 +373,13 @@ class AdaptiveSampler:
                     recent_images[index] = image
                 del image
 
-        return _Scan(important=important, background=background, decoded=decoded, images=images)
+        return _Scan(
+            important=important,
+            background=background,
+            decoded=decoded,
+            images=images,
+            times=np.asarray(clock.times),
+        )
 
     def _decode_selected(
         self,
@@ -326,14 +387,29 @@ class AdaptiveSampler:
         config: PreprocessingConfig,
         metadata: VideoMetadata,
         selected: list[FrameMark],
+        first_pass_times: np.ndarray,
+        native_fps: float,
     ) -> dict[int, np.ndarray]:
-        """Pass 2: decode again, keep only the selected frames, stop after the last."""
+        """Pass 2: decode again, keep only the selected frames, stop after the last.
+
+        Every frame up to the last selected one must have the presentation time
+        pass 1 measured, so an image can never be paired with another frame's time.
+        """
         wanted = {mark.index for mark in selected}
         last = max(wanted)
         images: dict[int, np.ndarray] = {}
-        frames = self.reader.iter_frames(video_path, max_dim=config.reading.max_dim, metadata=metadata)
+        clock = PresentationClock(native_fps)
+        frames = _timed_frames(self.reader, video_path, config, metadata)
         with closing(frames):
-            for index, image in enumerate(frames):
+            for index, (pts, image) in enumerate(frames):
+                time = clock.next(pts)
+                if index >= len(first_pass_times) or not math.isclose(
+                    time, float(first_pass_times[index]), rel_tol=1e-9, abs_tol=1e-6
+                ):
+                    raise PreprocessingError(
+                        f"Second decoding pass of {video_path.name} returned other frame times "
+                        "than the first"
+                    )
                 if index in wanted:
                     images[index] = image
                 if index >= last:

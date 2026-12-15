@@ -12,7 +12,7 @@ to write captions.
 ## Setup
 
 Use Python 3.13 or newer with `uv`. The default `adaptive` sampling method also
-needs `ffmpeg` and `ffprobe` on `PATH`; the Docker image includes both. The
+needs `ffmpeg` and `ffprobe` (5.1 or newer) on `PATH`; the Docker image includes both. The
 `uniform` method uses OpenCV and does not require the FFmpeg executables.
 
 ```bash

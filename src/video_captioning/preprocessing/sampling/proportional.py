@@ -214,7 +214,8 @@ def _windows(times: np.ndarray, activity: np.ndarray, config: ProportionalAlloca
         members.append(frames)
         if weights[w] > 0 and frames.size:
             span = float(times[frames].max() - times[frames].min())
-            fit = frames.size if config.min_interval_seconds <= 0 else (
+            # Spacings within the selection tolerance impose no constraint.
+            fit = frames.size if config.min_interval_seconds <= _EPS else (
                 int(math.floor(span / config.min_interval_seconds + _EPS)) + 1
             )
             capacity[w] = min(frames.size, fit)

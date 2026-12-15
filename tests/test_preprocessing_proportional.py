@@ -399,6 +399,10 @@ class TieAndSpacingRegressionTests(unittest.TestCase):
         self.assertEqual(uniform(np.array([1e8, 1e8 + 0.25]), 2, 0.25), [0, 1])
         self.assertEqual(uniform(np.array([2.0, 2.0, 2.0]), 5, 0.0), [0, 1, 2])
 
+    def test_subnormal_spacing_does_not_overflow_active_window_capacity(self) -> None:
+        signal = _signal([1.0, 1.0, 1.0])
+        self.assertEqual(_allocate(signal, 3, min_interval_seconds=1e-310), [0, 1, 2])
+
     def test_uniform_matches_brute_force_with_large_offsets_and_tiny_spacing(self) -> None:
         rng = np.random.default_rng(11)
         for case in range(300):

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Iterator
 from fractions import Fraction
 from pathlib import Path
+from typing import IO, NamedTuple
 
 import numpy as np
 
@@ -110,7 +113,31 @@ class FFmpegReader:
         max_dim: int,
         metadata: VideoMetadata | None = None,
     ) -> Iterator[np.ndarray]:
-        """Yield downscaled BGR frames in decode order."""
+        """Yield downscaled BGR frames in presentation order, one per decoded frame."""
+        frames = self.iter_timed_frames(video_path, max_dim=max_dim, metadata=metadata)
+        try:
+            for frame in frames:
+                yield frame.image
+        finally:
+            frames.close()
+
+    def iter_timed_frames(
+        self,
+        video_path: Path,
+        *,
+        max_dim: int,
+        metadata: VideoMetadata | None = None,
+    ) -> Iterator[TimedFrame]:
+        """Yield every decoded frame once with its presentation timestamp.
+
+        ``-fps_mode passthrough`` keeps ffmpeg from duplicating or dropping
+        frames to reach a constant output rate (the raw-video output would
+        otherwise be constant-rate), so frame ``i`` here is the ``i``-th
+        decoded frame of the source. The ``showinfo`` filter, last in the
+        chain, logs each frame's PTS on stderr in the same order; those values
+        are seconds on ffmpeg's input time axis (the container start is 0), or
+        ``None`` for a frame without a PTS. No extra decoding is needed.
+        """
         ffmpeg, _ = ensure_ffmpeg()
         meta = metadata or self.probe(video_path)
         target_w, target_h = scaled_dims(meta.width, meta.height, max_dim)
@@ -118,42 +145,133 @@ class FFmpegReader:
 
         cmd = [
             ffmpeg,
-            "-v",
-            "error",
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "info",
             "-i",
             str(video_path),
+            "-map",
+            "0:v:0",
             "-vf",
-            f"scale={target_w}:{target_h}",
+            f"scale={target_w}:{target_h},showinfo=checksum=0",
+            "-fps_mode",
+            "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",
             "bgr24",
             "pipe:1",
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if proc.stdout is None:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.stdout is None or proc.stderr is None:
             _stop(proc, early=True)
-            raise PreprocessingError(f"ffmpeg failed to open stdout pipe for {video_path}")
+            raise PreprocessingError(f"ffmpeg failed to open its pipes for {video_path}")
+        log = _ShowinfoLog(proc.stderr)
 
         finished = False
+        count = 0
         try:
             while True:
                 raw = proc.stdout.read(frame_bytes)
                 if not raw or len(raw) < frame_bytes:
                     break
-                yield np.frombuffer(raw, dtype=np.uint8).reshape(target_h, target_w, 3).copy()
+                pts = log.pts(count)
+                image = np.frombuffer(raw, dtype=np.uint8).reshape(target_h, target_w, 3).copy()
+                count += 1
+                yield TimedFrame(pts, image)
             finished = True
         finally:
             # Runs on normal end, on close() by the consumer and on errors. Nothing
             # is raised here, so an early stop (which makes ffmpeg exit with
             # SIGPIPE/SIGKILL) never replaces the consumer's own exception.
             return_code = _stop(proc, early=not finished)
+            log.close()
         if return_code is None:
             raise PreprocessingError(f"ffmpeg did not exit after decoding {video_path}")
         if return_code != 0:
             raise PreprocessingError(
                 f"ffmpeg decode failed for {video_path} (exit {return_code})"
             )
+        if log.count != count:
+            raise PreprocessingError(
+                f"ffmpeg reported {log.count} frame timestamps for {count} frames of {video_path}"
+            )
+
+
+class TimedFrame(NamedTuple):
+    pts: float | None
+    """Presentation timestamp in seconds on ffmpeg's input time axis; ``None`` if unknown."""
+    image: np.ndarray
+
+
+_PREFIX = r"^\[Parsed_showinfo_\d+ @ [^\]]*\]\s+"
+"""Only the filter's own messages; side-data lines that follow may contain any text."""
+_TIME_BASE = re.compile(_PREFIX + r"config in time_base:\s*(\d+)/(\d+)")
+_FRAME = re.compile(_PREFIX + r"n:\s*\d+\s+pts:\s*(NOPTS|-?\d+)\s")
+
+
+class _ShowinfoLog:
+    """Collects the ``showinfo`` PTS of every frame from ffmpeg's stderr in a thread.
+
+    The thread also keeps the pipe drained, so ffmpeg never blocks on a full
+    stderr. The exact integer PTS and the filter time base are used, not the
+    rounded ``pts_time`` text. A reconfigured filter (e.g. after a resolution
+    change) logs its time base again and restarts ``n``; entries are therefore
+    matched by order, not by ``n``.
+    """
+
+    def __init__(self, stream: IO[bytes]) -> None:
+        self._stream = stream
+        self._values: list[float | None] = []
+        self._done = False
+        self._changed = threading.Condition()
+        self._thread = threading.Thread(target=self._read, name="ffmpeg-showinfo", daemon=True)
+        self._thread.start()
+
+    @property
+    def count(self) -> int:
+        with self._changed:
+            return len(self._values)
+
+    def _read(self) -> None:
+        time_base = Fraction(0)
+        try:
+            for raw_line in self._stream:
+                line = raw_line.decode("utf-8", "replace")
+                if "showinfo" not in line:
+                    continue
+                if match := _TIME_BASE.match(line):
+                    num, den = int(match[1]), int(match[2])
+                    time_base = Fraction(num, den) if den else Fraction(0)
+                elif match := _FRAME.match(line):
+                    value = None if match[1] == "NOPTS" or not time_base else float(int(match[1]) * time_base)
+                    with self._changed:
+                        self._values.append(value)
+                        self._changed.notify_all()
+        except (OSError, ValueError):
+            pass  # the pipe was closed under us; the frame count check reports a shortfall
+        finally:
+            with self._changed:
+                self._done = True
+                self._changed.notify_all()
+
+    def pts(self, index: int) -> float | None:
+        """PTS of frame ``index``; ffmpeg logs it before writing the frame's bytes."""
+        with self._changed:
+            if not self._changed.wait_for(
+                lambda: len(self._values) > index or self._done, timeout=EXIT_TIMEOUT_SEC
+            ) or len(self._values) <= index:
+                raise PreprocessingError(f"ffmpeg reported no timestamp for frame {index}")
+            return self._values[index]
+
+    def close(self) -> None:
+        """Wait (bounded) for the reader thread after ffmpeg has exited, then close the pipe."""
+        self._thread.join(timeout=EXIT_TIMEOUT_SEC)
+        try:
+            self._stream.close()
+        except OSError:
+            pass
 
 
 def _stop(proc: subprocess.Popen[bytes], *, early: bool) -> int | None:

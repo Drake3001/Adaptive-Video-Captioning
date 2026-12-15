@@ -49,6 +49,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from video_captioning.preprocessing.sampling.change_detector import downscale, to_gray
+from video_captioning.preprocessing.sampling.timing import CFR_TOLERANCE, constant_rate_times
 
 MOTION_PERCENTILE = 95.0
 ACTIVE_PERCENTILE = 90.0
@@ -130,37 +131,75 @@ def ema_alpha(tau_seconds: float, fps: float) -> float:
 
 class ActivityScorer:
     """Streaming scorer: call :meth:`update` once per decoded frame, then
-    :meth:`finish`. Frame ``i`` gets timestamp ``i / fps``."""
+    :meth:`finish`.
+
+    ``timestamp`` is the frame's presentation time (see
+    :class:`~video_captioning.preprocessing.sampling.timing.PresentationClock`);
+    without one, frame ``i`` is at ``i / fps``. A frame whose distance to the
+    previous one is within half a period of ``1 / fps`` advances the averages
+    by exactly one nominal period, so constant-rate input scores as before.
+    Otherwise (variable frame rate) the averages follow the real time: the
+    previous frame is first held for the part of the gap beyond one period,
+    then the new frame enters with a step of ``min(gap, 1 / fps)``. A long
+    freeze therefore settles both averages on the frozen picture and the next
+    change scores like a cut; a zero gap leaves the averages unchanged.
+    """
 
     def __init__(self, fps: float, config: ActivityScoringConfig | None = None) -> None:
         if not (math.isfinite(fps) and fps > 0):
             raise ValueError("fps must be a finite number greater than 0")
         self.fps = fps
         self.config = config or ActivityScoringConfig()
+        self._period = 1.0 / fps
         self._fast_alpha = ema_alpha(self.config.fast_tau_seconds, fps)
         self._slow_alpha = ema_alpha(self.config.slow_tau_seconds, fps)
         self._fast: np.ndarray | None = None
         self._slow: np.ndarray | None = None
+        self._previous: np.ndarray | None = None
         self._motion = array("d")
         self._structure = array("d")
+        self._times = array("d")
 
-    def update(self, frame: np.ndarray) -> None:
+    def update(self, frame: np.ndarray, timestamp: float | None = None) -> None:
+        if timestamp is None:
+            timestamp = len(self._times) / self.fps
+        gap = timestamp - self._times[-1] if self._times else self._period
+        self._times.append(timestamp)
         small = self._prepare(frame)
         if self._fast is None or self._slow is None or self._fast.shape != small.shape:
             self._fast = small.copy()
             self._slow = small.copy()
-        else:
+        elif abs(gap - self._period) <= CFR_TOLERANCE * self._period:
             # In place, so no new full-size array is allocated per frame.
             cv2.addWeighted(small, self._fast_alpha, self._fast, 1.0 - self._fast_alpha, 0, dst=self._fast)
             cv2.addWeighted(small, self._slow_alpha, self._slow, 1.0 - self._slow_alpha, 0, dst=self._slow)
+        else:
+            self._advance(small, max(gap, 0.0))
+        self._previous = small
         difference = cv2.absdiff(self._fast, self._slow)
         self._motion.append(float(np.percentile(difference, MOTION_PERCENTILE)))
         self._structure.append(float(cv2.Laplacian(difference, cv2.CV_32F).var()))
 
+    def _advance(self, small: np.ndarray, gap: float) -> None:
+        step = min(gap, self._period)
+        hold = gap - step
+        for average, tau in (
+            (self._fast, self.config.fast_tau_seconds),
+            (self._slow, self.config.slow_tau_seconds),
+        ):
+            if hold > 0 and self._previous is not None:
+                keep = math.exp(-hold / tau)
+                cv2.addWeighted(self._previous, 1.0 - keep, average, keep, 0, dst=average)
+            alpha = 1.0 - math.exp(-step / tau)
+            cv2.addWeighted(small, alpha, average, 1.0 - alpha, 0, dst=average)
+
     def finish(self) -> ActivityTimeline:
         motion = np.frombuffer(self._motion, dtype=np.float64).copy()
         structure = np.frombuffer(self._structure, dtype=np.float64).copy()
-        return activity_timeline(motion, structure, self.fps, self.config)
+        if constant_rate_times(self._times, self.fps) is not None:
+            return activity_timeline(motion, structure, self.fps, self.config)
+        times = np.frombuffer(self._times, dtype=np.float64).copy()
+        return activity_timeline(motion, structure, self.fps, self.config, timestamps=times)
 
     def _prepare(self, frame: np.ndarray) -> np.ndarray:
         small = downscale(to_gray(frame), self.config.max_dim).astype(np.float32)
@@ -169,15 +208,31 @@ class ActivityScorer:
 
 
 def activity_timeline(
-    motion: np.ndarray, structure: np.ndarray, fps: float, config: ActivityScoringConfig
+    motion: np.ndarray,
+    structure: np.ndarray,
+    fps: float,
+    config: ActivityScoringConfig,
+    *,
+    timestamps: np.ndarray | None = None,
 ) -> ActivityTimeline:
-    """Normalise, combine, smooth and threshold raw per-frame signals."""
+    """Normalise, combine, smooth and threshold raw per-frame signals.
+
+    Without ``timestamps`` frame ``i`` is at ``i / fps`` and the smoothing
+    window counts frames. With them (variable frame rate; non-decreasing
+    seconds) the window covers ``smoothing_seconds`` of source time instead.
+    """
     motion = np.asarray(motion, dtype=np.float64)
     structure = np.asarray(structure, dtype=np.float64)
     if motion.shape != structure.shape or motion.ndim != 1:
         raise ValueError("motion and structure must be 1-D arrays of the same length")
     if not (np.all(np.isfinite(motion)) and np.all(np.isfinite(structure))):
         raise ValueError("motion and structure must be finite")
+    if timestamps is not None:
+        timestamps = np.asarray(timestamps, dtype=np.float64)
+        if timestamps.shape != motion.shape or not np.all(np.isfinite(timestamps)):
+            raise ValueError("timestamps must be finite and match the signals")
+        if timestamps.size > 1 and np.any(np.diff(timestamps) < 0):
+            raise ValueError("timestamps must be non-decreasing")
 
     total = config.motion_weight + config.structure_weight
     w_motion, w_structure = config.motion_weight / total, config.structure_weight / total
@@ -193,9 +248,12 @@ def activity_timeline(
     )
     recognised = (evidence >= config.noise_threshold) & (evidence > 0)
     combined = np.where(recognised, np.maximum(strength, config.noise_threshold), 0.0)
-    smoothed = smooth_centered(combined, smoothing_window(config.smoothing_seconds, fps))
+    if timestamps is None:
+        smoothed = smooth_centered(combined, smoothing_window(config.smoothing_seconds, fps))
+        timestamps = np.arange(len(motion), dtype=np.float64) / fps
+    else:
+        smoothed = smooth_centered_in_time(combined, timestamps, config.smoothing_seconds / 2)
     activity = config.raw_weight * combined + (1.0 - config.raw_weight) * smoothed
-    timestamps = np.arange(len(motion), dtype=np.float64) / fps
     return ActivityTimeline(timestamps, motion, structure, np.clip(activity, 0.0, 1.0))
 
 
@@ -259,4 +317,21 @@ def smooth_centered(values: np.ndarray, window: int) -> np.ndarray:
     positions = np.arange(values.size)
     start = np.maximum(positions - half, 0)
     stop = np.minimum(positions + half + 1, values.size)
+    return (sums[stop] - sums[start]) / (stop - start)
+
+
+def smooth_centered_in_time(values: np.ndarray, timestamps: np.ndarray, half_seconds: float) -> np.ndarray:
+    """Average of the frames within ``half_seconds`` of each frame's (sorted) time.
+
+    Like :func:`smooth_centered` but on the source time axis, so frames across a
+    long gap are not averaged together; ``half_seconds <= 0`` disables it.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    if half_seconds <= 0 or values.size == 0:
+        return values.copy()
+    times = np.asarray(timestamps, dtype=np.float64)
+    reach = half_seconds * (1 + 1e-9)
+    start = np.searchsorted(times, times - reach, side="left")
+    stop = np.searchsorted(times, times + reach, side="right")
+    sums = np.concatenate(([0.0], np.cumsum(values)))
     return (sums[stop] - sums[start]) / (stop - start)

@@ -76,9 +76,9 @@ class CountingFFmpegReader(FFmpegReader):
         super().__init__()
         self.passes = 0
 
-    def iter_frames(self, *args, **kwargs):
+    def iter_timed_frames(self, *args, **kwargs):
         self.passes += 1
-        return super().iter_frames(*args, **kwargs)
+        return super().iter_timed_frames(*args, **kwargs)
 
 
 class ConfigTests(unittest.TestCase):
@@ -180,9 +180,9 @@ class ProportionalMemoryTests(unittest.TestCase):
         updates = []
 
         class RecordingScorer(ActivityScorer):
-            def update(self, frame):
+            def update(self, frame, timestamp=None):
                 updates.append(int(frame[0, 0, 0]))
-                super().update(frame)
+                super().update(frame, timestamp)
 
         def no_detector():
             raise AssertionError("the change detector must not run for proportional")

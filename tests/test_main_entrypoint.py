@@ -70,9 +70,9 @@ class FakeModelClient:
         if self.kwargs.get("model") == "broken-model":
             # Raw SDK/transport text must never reach results or logs.
             request = httpx.Request("POST", "https://api.example.test/v1?key=sk-live-SECRET123")
-            raise ModelRequestError(
-                "Model API request failed: payload sk-live-SECRET123"
-            ) from openai.APIConnectionError(request=request)
+            failure = ModelRequestError.from_sdk_error(openai.APIConnectionError(request=request))
+            failure.args = ("Model API request failed: payload sk-live-SECRET123",)
+            raise failure
         return f"caption via {self.kwargs.get('model')}"
 
 

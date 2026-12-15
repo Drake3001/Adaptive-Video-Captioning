@@ -10,7 +10,7 @@ import httpx
 import openai
 from structlog.testing import capture_logs
 
-from video_captioning.io.download import download_video
+from video_captioning.io.download import SOCKET_TIMEOUT_SECONDS, download_video
 from video_captioning.inference import ModelRequestError, ModelResponseError
 from video_captioning.preprocessing.types import PreprocessingError
 from video_captioning.workflow.errors import public_error, redact
@@ -43,8 +43,7 @@ class PublicErrorTests(unittest.TestCase):
             (_status_error(401), "ModelRequestError: HTTP 401 (APIStatusError)"),
             (openai.APITimeoutError(request=httpx.Request("GET", "https://x.test")), "ModelRequestError: timeout"),
         ):
-            error = ModelRequestError(f"Model API request failed: {cause}")
-            error.__cause__ = cause
+            error = ModelRequestError.from_sdk_error(cause)
             with self.subTest(expected=expected):
                 self.assertEqual(public_error(error), expected)
                 self.assertNotIn("SECRET", public_error(error))
@@ -115,8 +114,9 @@ class DownloadLoggingTests(unittest.TestCase):
     def test_logs_host_only_and_requests_the_exact_url(self) -> None:
         opened: list[str] = []
 
-        def fake_urlopen(url: str):
+        def fake_urlopen(url: str, *, timeout: float):
             opened.append(url)
+            self.assertEqual(timeout, SOCKET_TIMEOUT_SECONDS)
             return io.BytesIO(b"video-bytes")
 
         import tempfile

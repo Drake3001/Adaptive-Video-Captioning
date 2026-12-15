@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -35,8 +36,24 @@ class StageWorkers:
     process_pool: ProcessPoolExecutor
 
     async def download(self, task: VideoTask, videos_dir: Path, skip_download: bool) -> Path:
+        """Resolve or download the video in a thread, holding a download slot.
+
+        A thread cannot be interrupted, so on cancellation the download is told
+        to stop (it checks between chunks and before publishing the file) and
+        the slot is kept until the thread has really finished; then
+        ``CancelledError`` propagates. The cancelled download publishes nothing.
+        """
         async with self.download_slots:
-            return await asyncio.to_thread(resolve_video_path, task, videos_dir, skip_download)
+            cancel = threading.Event()
+            worker = asyncio.ensure_future(
+                asyncio.to_thread(resolve_video_path, task, videos_dir, skip_download, cancel=cancel)
+            )
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancel.set()
+                await _wait_for_thread(worker)
+                raise
 
     async def preprocess(
         self, task_id: str, video_path: Path, config: PreprocessingConfig
@@ -44,6 +61,25 @@ class StageWorkers:
         return await asyncio.get_running_loop().run_in_executor(
             self.process_pool, partial(process_video, video_path, config, task_id=task_id)
         )
+
+
+async def _wait_for_thread(worker: asyncio.Future) -> None:
+    """Wait until ``worker`` has finished, deferring further cancellations of
+    the caller; its outcome is discarded (the caller is being cancelled)."""
+    deferred: asyncio.CancelledError | None = None
+    while not worker.done():
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError as error:
+            if worker.done():
+                break
+            deferred = error
+        except Exception:
+            break
+    if not worker.cancelled():
+        worker.exception()  # mark as retrieved
+    if deferred is not None:
+        raise deferred
 
 
 async def gather_or_cancel[Result](awaitables: Iterable[Awaitable[Result]]) -> list[Result]:

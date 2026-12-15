@@ -263,7 +263,8 @@ def _provider_status_error(code: int):
 
     request = httpx.Request("POST", "https://api.test/v1/chat/completions")
     response = httpx.Response(code, request=request, text=f'{{"error": "{PROVIDER_SECRET}"}}')
-    return openai.AuthenticationError(
+    error_class = openai.AuthenticationError if code == 401 else openai.APIStatusError
+    return error_class(
         f"Error code: {code} - {PROVIDER_SECRET}", response=response, body={"error": PROVIDER_SECRET}
     )
 
@@ -279,67 +280,111 @@ def _sdk(side_effect=None, result=None, *, is_async: bool = False) -> Mock:
 
 
 class SafeErrorsAndLogsTests(unittest.IsolatedAsyncioTestCase):
-    BASE_URL = "https://user:pa55word@proxy.test:8443/v1?api_key=QUERYSECRET#FRAGSECRET"
+    BASE_URL = "https://user:pa55word@proxy.test:8443/PATHSECRET/v1?api_key=QUERYSECRET#FRAGSECRET"
+    SECRETS = (PROVIDER_SECRET, "pa55word", "PATHSECRET", "QUERYSECRET", "FRAGSECRET", "user:")
 
     def _config(self):
         return load_model_config(
             api_key="k", model="m", base_url=self.BASE_URL, settings=_settings()
         )
 
-    def _assert_safe(self, error: ModelRequestError, cause) -> None:
-        self.assertNotIn(PROVIDER_SECRET, str(error))
+    def _assert_safe(self, error: ModelRequestError, logs) -> None:
+        import traceback
+
         self.assertEqual(str(error), "Model API request failed: HTTP 401 (AuthenticationError)")
         self.assertEqual(error.status_code, 401)
-        self.assertEqual(error.category, "AuthenticationError")
-        self.assertIs(error.__cause__, cause)
+        self.assertEqual((error.category, error.kind), ("AuthenticationError", "status"))
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        formatted = "".join(traceback.format_exception(error))
+        self.assertIn("ModelRequestError: Model API request failed: HTTP 401", formatted)
+        self.assertNotIn("openai", formatted.split("ModelRequestError")[-1])
+        self.assertNotIn("direct cause", formatted)
+        self.assertNotIn("During handling", formatted)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, formatted)
+            self.assertNotIn(secret, repr(logs))
+        started = next(entry for entry in logs if entry["event"] == "model_request_started")
+        self.assertEqual(started["endpoint"], "https://proxy.test:8443")
 
-    def test_sync_status_error_hides_provider_text(self) -> None:
-        cause = _provider_status_error(401)
-        client = ChatClient(self._config(), sdk_client=_sdk(side_effect=cause))
-        with self.assertRaises(ModelRequestError) as caught:
+    def test_sync_status_error_traceback_and_logs_are_safe(self) -> None:
+        from structlog.testing import capture_logs
+
+        client = ChatClient(self._config(), sdk_client=_sdk(side_effect=_provider_status_error(401)))
+        with capture_logs() as logs, self.assertRaises(ModelRequestError) as caught:
             client.chat([{"role": "user", "content": "x"}])
-        self._assert_safe(caught.exception, cause)
+        self._assert_safe(caught.exception, logs)
 
-    async def test_async_status_error_hides_provider_text(self) -> None:
-        cause = _provider_status_error(401)
-        client = AsyncChatClient(self._config(), sdk_client=_sdk(side_effect=cause, is_async=True))
-        with self.assertRaises(ModelRequestError) as caught:
+    async def test_async_status_error_traceback_and_logs_are_safe(self) -> None:
+        from structlog.testing import capture_logs
+
+        sdk = _sdk(side_effect=_provider_status_error(401), is_async=True)
+        client = AsyncChatClient(self._config(), sdk_client=sdk)
+        with capture_logs() as logs, self.assertRaises(ModelRequestError) as caught:
             await client.chat([{"role": "user", "content": "x"}])
-        self._assert_safe(caught.exception, cause)
+        self._assert_safe(caught.exception, logs)
+
+    async def test_uncaught_error_printed_by_the_interpreter_is_safe(self) -> None:
+        import io
+        import sys
+
+        client = AsyncChatClient(
+            self._config(), sdk_client=_sdk(side_effect=_provider_status_error(500), is_async=True)
+        )
+        stream = io.StringIO()
+        try:
+            await client.chat([{"role": "user", "content": "x"}])
+        except ModelRequestError:
+            # What the default ``sys.excepthook`` prints for an uncaught error.
+            import traceback
+
+            traceback.print_exc(file=stream)
+        printed = stream.getvalue()
+        self.assertIn("HTTP 500 (APIStatusError)", printed)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, printed)
 
     async def test_connection_and_timeout_errors_have_safe_categories(self) -> None:
+        import traceback
+
         import httpx
         import openai
 
-        request = httpx.Request("POST", "https://api.test/v1?sig=SECRET")
-        for cause, text in (
-            (openai.APITimeoutError(request=request), "timeout"),
-            (openai.APIConnectionError(message="SECRET reset", request=request), "connection error"),
+        request = httpx.Request("POST", "https://api.test/v1?sig=QUERYSECRET")
+        for cause, text, kind in (
+            (openai.APITimeoutError(request=request), "timeout", "timeout"),
+            (openai.APIConnectionError(message="PATHSECRET reset", request=request),
+             "connection error", "connection"),
         ):
             with self.subTest(text=text):
                 client = AsyncChatClient(self._config(), sdk_client=_sdk(side_effect=cause, is_async=True))
                 with self.assertRaises(ModelRequestError) as caught:
                     await client.chat([{"role": "user", "content": "x"}])
                 self.assertEqual(str(caught.exception), f"Model API request failed: {text}")
+                self.assertEqual(caught.exception.kind, kind)
                 self.assertIsNone(caught.exception.status_code)
-                self.assertIs(caught.exception.__cause__, cause)
+                self.assertIsNone(caught.exception.__cause__)
+                formatted = "".join(traceback.format_exception(caught.exception))
+                for secret in self.SECRETS:
+                    self.assertNotIn(secret, formatted)
 
-    def test_logged_url_has_no_userinfo_query_or_fragment(self) -> None:
-        from structlog.testing import capture_logs
+    def test_request_failure_reason_uses_safe_fields_only(self) -> None:
+        from video_captioning.inference import request_failure_reason
 
-        client = ChatClient(self._config(), sdk_client=_sdk(result=_completion("ok")))
-        with capture_logs() as logs:
-            client.chat([{"role": "user", "content": "x"}])
-        started = next(entry for entry in logs if entry["event"] == "model_request_started")
-        self.assertEqual(started["url"], "https://proxy.test:8443/v1/chat/completions")
-        for secret in ("user", "pa55word", "QUERYSECRET", "FRAGSECRET"):
-            self.assertNotIn(secret, str(logs))
+        failure = ModelRequestError.from_sdk_error(_provider_status_error(429))
+        self.assertEqual(request_failure_reason(failure), "HTTP 429 (APIStatusError)")
+        self.assertIsNone(request_failure_reason(ModelRequestError("own error")))
+        # A chained SDK exception is ignored: only the safe fields are read.
+        own = ModelRequestError("own error")
+        own.__cause__ = _provider_status_error(401)
+        self.assertIsNone(request_failure_reason(own))
 
-    def test_safe_endpoint_variants(self) -> None:
+    def test_safe_endpoint_keeps_scheme_host_and_port_only(self) -> None:
         from video_captioning.inference.client import safe_endpoint
 
-        self.assertEqual(safe_endpoint("http://[::1]:8000/v1?k=s"), "http://[::1]:8000/v1")
-        self.assertEqual(safe_endpoint("https://h.test"), "https://h.test")
+        self.assertEqual(safe_endpoint(self.BASE_URL), "https://proxy.test:8443")
+        self.assertEqual(safe_endpoint("http://[::1]:8000/v1?k=s"), "http://[::1]:8000")
+        self.assertEqual(safe_endpoint("https://h.test/TOKEN/v1"), "https://h.test")
         self.assertEqual(safe_endpoint("https://h.test:notaport/v1"), "[invalid URL]")
 
 

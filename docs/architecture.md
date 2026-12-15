@@ -103,9 +103,17 @@ Dependencies point one way: `cli` → `workflow` → `config`, `io`;
   is cancelled (or the run is), its siblings are cancelled and awaited before
   the cancellation propagates, so model clients are closed only after no
   request uses them.
-- Model request errors carry only a safe category and HTTP status (the SDK
-  exception stays as `__cause__`), never the provider's response text; logs
-  show the endpoint without userinfo, query or fragment.
+- Model request errors carry only safe fields (SDK exception class, kind,
+  HTTP status). The SDK exception is not chained (neither `__cause__` nor
+  `__context__`), so tracebacks never show provider response text; logs show
+  the endpoint as `scheme://host[:port]` only.
+- Downloads write to a private temporary file next to the target and rename
+  it into place only after a complete read, with a socket timeout per
+  operation and a deadline for the whole transfer. A failed or cancelled
+  download leaves no partial file and keeps an existing one. A cancelled
+  download thread is told to stop and keeps its download slot until it has
+  finished; it re-checks cancellation under a lock right before publishing,
+  so it cannot overwrite a newer download of the same file.
 - The CLI does not write intermediate analyses or images and does not
   checkpoint in-progress tasks. Drive upload is a separate command.
 

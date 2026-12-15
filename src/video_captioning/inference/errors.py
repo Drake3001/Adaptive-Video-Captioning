@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import openai
+
+FailureKind = Literal["status", "timeout", "connection", "other"]
 
 
 class ModelConfigError(ValueError):
@@ -12,30 +16,52 @@ class ModelConfigError(ValueError):
 class ModelRequestError(RuntimeError):
     """A model API request failed or could not be built.
 
-    ``category`` and ``status_code`` describe an SDK failure without any provider
-    text (``None`` for errors raised by this package itself); the SDK exception
-    stays available as ``__cause__``.
+    For SDK failures the safe fields ``category`` (SDK exception class name),
+    ``kind`` and ``status_code`` describe what happened. The SDK exception
+    itself is neither the message, the ``__cause__`` nor the ``__context__``:
+    its text and request/response objects can carry provider payloads, so it
+    must not appear in tracebacks. Errors raised by this package itself have
+    ``category``/``kind`` of ``None``.
     """
 
     def __init__(
-        self, message: str, *, category: str | None = None, status_code: int | None = None
+        self,
+        message: str,
+        *,
+        category: str | None = None,
+        kind: FailureKind | None = None,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
+        self.kind = kind
         self.status_code = status_code
 
     @classmethod
     def from_sdk_error(cls, error: BaseException) -> ModelRequestError:
-        """Wrap an SDK exception; the message never includes the provider's text.
+        """Safe replacement for an SDK exception, built from its type and status code.
 
-        Raise the result ``from error`` to keep the original exception as cause.
+        Raise it outside the ``except`` block (or ``from None``) so the SDK
+        exception is not chained.
         """
-        reason = sdk_failure_reason(error)
-        status = error.status_code if isinstance(error, openai.APIStatusError) else None
+        kind: FailureKind
+        status_code: int | None = None
+        if isinstance(error, openai.APIStatusError):
+            kind = "status"
+            code = getattr(error, "status_code", None)
+            status_code = code if isinstance(code, int) and not isinstance(code, bool) else None
+        elif isinstance(error, openai.APITimeoutError):
+            kind = "timeout"
+        elif isinstance(error, openai.APIConnectionError):
+            kind = "connection"
+        else:
+            kind = "other"
+        category = type(error).__name__
         return cls(
-            f"Model API request failed: {reason}",
-            category=type(error).__name__,
-            status_code=status,
+            f"Model API request failed: {_describe(kind, category, status_code)}",
+            category=category,
+            kind=kind,
+            status_code=status_code,
         )
 
 
@@ -43,23 +69,21 @@ class ModelResponseError(RuntimeError):
     """A model API response has an unexpected shape or contains no usable JSON."""
 
 
-def sdk_failure_reason(error: BaseException) -> str:
-    """Short reason for an SDK exception (status code, timeout, connection) built
-    from its type and status only, never from its message."""
-    if isinstance(error, openai.APIStatusError):
-        return f"HTTP {error.status_code} ({type(error).__name__})"
-    if isinstance(error, openai.APITimeoutError):
-        return "timeout"
-    if isinstance(error, openai.APIConnectionError):
-        return "connection error"
-    return f"request failed ({type(error).__name__})"
-
-
 def request_failure_reason(error: ModelRequestError) -> str | None:
-    """Short reason derived from the SDK exception behind ``error`` (status code,
-    timeout, connection), without SDK message text; ``None`` when the error was
-    raised by this package itself rather than by the SDK."""
-    cause = error.__cause__
-    if cause is None:
+    """Short reason from the error's safe fields (status code, timeout,
+    connection); ``None`` when it was raised by this package itself rather
+    than for an SDK failure. Never reads exception text."""
+    if error.kind is None:
         return None
-    return sdk_failure_reason(cause)
+    return _describe(error.kind, error.category, error.status_code)
+
+
+def _describe(kind: FailureKind, category: str | None, status_code: int | None) -> str:
+    if kind == "status":
+        status = f"HTTP {status_code}" if status_code is not None else "HTTP error"
+        return f"{status} ({category})"
+    if kind == "timeout":
+        return "timeout"
+    if kind == "connection":
+        return "connection error"
+    return f"request failed ({category})"

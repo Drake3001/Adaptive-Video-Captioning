@@ -38,8 +38,8 @@ class ChatModel(Protocol):
 
 
 def safe_endpoint(base_url: str) -> str:
-    """``scheme://host[:port]/path`` of ``base_url``: userinfo, query and fragment
-    are dropped so credentials or signed parameters never reach the logs."""
+    """``scheme://host[:port]`` of ``base_url``. Path, query, fragment and
+    userinfo are dropped: proxies and gateways put tokens in any of them."""
     try:
         parts = urlsplit(base_url)
         port = f":{parts.port}" if parts.port is not None else ""
@@ -48,7 +48,7 @@ def safe_endpoint(base_url: str) -> str:
     host = parts.hostname or ""
     if ":" in host:  # IPv6 literal
         host = f"[{host}]"
-    return f"{parts.scheme}://{host}{port}{parts.path}"
+    return f"{parts.scheme}://{host}{port}"
 
 
 class _ClientBase:
@@ -69,7 +69,7 @@ class _ClientBase:
             "model_request_started",
             provider=self.config.provider,
             model=self.config.model,
-            url=f"{safe_endpoint(self.config.base_url)}/chat/completions",
+            endpoint=safe_endpoint(self.config.base_url),
         )
         params = {
             "model": self.config.model,
@@ -114,8 +114,11 @@ class AsyncChatClient(_ClientBase):
                 **params
             )
         except OpenAIError as error:
-            raise ModelRequestError.from_sdk_error(error) from error
-        return self._completed(response)
+            failure = ModelRequestError.from_sdk_error(error)
+        else:
+            return self._completed(response)
+        # Raised outside the except block: the SDK exception is neither cause nor context.
+        raise failure from None
 
     async def aclose(self) -> None:
         await self._client.close()
@@ -151,8 +154,11 @@ class ChatClient(_ClientBase):
         try:
             response = self._client.with_options(timeout=timeout).chat.completions.create(**params)
         except OpenAIError as error:
-            raise ModelRequestError.from_sdk_error(error) from error
-        return self._completed(response)
+            failure = ModelRequestError.from_sdk_error(error)
+        else:
+            return self._completed(response)
+        # Raised outside the except block: the SDK exception is neither cause nor context.
+        raise failure from None
 
     def close(self) -> None:
         self._client.close()

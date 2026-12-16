@@ -198,6 +198,7 @@ def run_command(
                 stage=stage,
             )
         else:
+            stage[0] = "external"
             cli_pkg.run_pipeline(
                 config=config,
                 tasks=tasks,
@@ -214,7 +215,7 @@ def run_command(
             raise typer.Exit(code=2) from None
         raise
     except OSError as error:
-        code = 1 if stage[0] == "output" else 2
+        code = 2 if stage[0] in {"config", "input"} else 1
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(code=code) from None
 

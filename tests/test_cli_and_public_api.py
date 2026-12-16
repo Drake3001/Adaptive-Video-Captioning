@@ -628,6 +628,23 @@ class RunCliTests(unittest.TestCase):
         self.assertEqual(res_internal.exit_code, 1)
         self.assertIsInstance(res_internal.exception, ValueError)
 
+    def test_patched_run_pipeline_maps_oserror_to_1_and_config_error_to_2(self) -> None:
+        with (
+            patch("video_captioning.cli.configure_cli_logging"),
+            patch("video_captioning.cli.run_pipeline", side_effect=OSError("disk full")),
+        ):
+            res_io = self.runner.invoke(cli_module.app, ["run"])
+        self.assertEqual(res_io.exit_code, 1)
+        self.assertIn("disk full", res_io.stderr)
+
+        with (
+            patch("video_captioning.cli.configure_cli_logging"),
+            patch("video_captioning.cli.run_pipeline", side_effect=ConfigError("bad config")),
+        ):
+            res_cfg = self.runner.invoke(cli_module.app, ["run"])
+        self.assertEqual(res_cfg.exit_code, 2)
+        self.assertIn("bad config", res_cfg.stderr)
+
     def test_project_root_resolves_repo_even_from_external_cwd(self) -> None:
         with chdir(self.tmp):
             self.assertEqual(cli_module._project_root(), REPO_ROOT)

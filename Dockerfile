@@ -23,7 +23,7 @@ COPY config/pipeline.example.yaml ./config/pipeline.yaml
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
-# Runtime contract (see README "Running"):
+# Runtime contract (see README "Docker"):
 #   /input/tasks.json      -> default --tasks when present
 #   /output/results.json   -> default --output when /output is mounted
 #   /config/pipeline.yaml  -> optional mounted config (overrides the baked one)

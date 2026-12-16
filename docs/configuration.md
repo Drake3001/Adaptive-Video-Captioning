@@ -51,7 +51,8 @@ See [the example](../config/pipeline.example.yaml) for a starting point.
   first, then `config/pipeline.yaml` in the current directory and finally in
   the project root. A supplied `--config` (or `PATH`) must resolve to a file;
   relative paths are looked up in the current directory and then the project
-  root. (`video-caption preprocess` uses built-in `PreprocessingConfig()`
+  root (if a matching path is a directory, loading fails immediately instead of
+  falling back). (`video-caption preprocess` uses built-in `PreprocessingConfig()`
   defaults unless `--config` is explicitly provided.)
 - On `video-caption run`, `--tasks` defaults to `/input/tasks.json` when it
   exists, otherwise `input/tasks.json`; `--output` defaults to

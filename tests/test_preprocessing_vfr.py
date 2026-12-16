@@ -186,6 +186,7 @@ class PresentationClockTests(unittest.TestCase):
 
     def test_reset_threshold_uses_source_precision(self) -> None:
         for fps, pts, resets in (
+            (10, [0.18, 0.68, 0.18], 0),
             (3, [100000000, 300000002 / 3, 100000000], 0),
             (10, [0, 1, 0.4999999995], 1),
         ):

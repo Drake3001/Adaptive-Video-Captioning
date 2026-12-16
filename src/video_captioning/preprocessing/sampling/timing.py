@@ -18,6 +18,8 @@ turns that sequence into the times the samplers use:
   segment: its first frame is placed one period after the previous frame
   and the following frames keep their spacing from there. A jump is measured
   from the highest observed PTS in this segment, ignoring extrapolated times.
+  This is a heuristic. Without segment markers, a temporary reversal larger
+  than the threshold also starts a segment and can inflate the duration.
 
 :func:`constant_rate_times` is the constant-frame-rate guard: if every time is
 within half a frame period of ``index / fps``, the exact ``index / fps``
@@ -74,9 +76,10 @@ class PresentationClock:
                 self._origin = pts - expected
             time = pts - self._origin
             limit = max(RESET_SECONDS, RESET_PERIODS * self.period)
-            # Compare on the source time axis so the threshold is rounded at
-            # the same precision as the timestamps, even for large origins.
-            if self._peak_pts is not None and pts + limit < self._peak_pts:
+            # Allow one representable step for rounding the sum at the
+            # boundary (e.g. 0.18 + 0.5 falls just below 0.68).
+            boundary = math.nextafter(pts + limit, math.inf)
+            if self._peak_pts is not None and boundary < self._peak_pts:
                 self.resets += 1
                 self._origin = pts - expected
                 self._peak_pts = pts

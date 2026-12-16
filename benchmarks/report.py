@@ -2,8 +2,9 @@
 
 Task records hold ids, statuses, stage timings and counts only: no video
 URL, no file path (``metrics.video.path`` is dropped), no raw error text
-(only the error category before the first ``:``), no prompts and, unless
-asked for, no caption text.
+(only the error category before the first ``:``), no unknown style names
+(unrecognized caption styles are recorded as ``<unknown>``), no prompts and,
+unless asked for, no caption text.
 
 Aggregates state their denominators. A stage's statistics cover only the
 tasks that have a measurement for it (``n``); tasks that failed before it
@@ -18,8 +19,10 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from video_captioning.inference import list_caption_styles
 from video_captioning.pipeline import PreprocessOutcome, TaskOutcome
 
+UNKNOWN_STYLE = "<unknown>"
 PREPROCESS_TIMINGS = ("fetch_s", "preprocess_s", "total_s")
 FULL_TIMINGS = ("fetch_s", "preprocess_s", "analysis_s", "captions_s", "total_s")
 COUNTS = ("sampled_count", "post_pruned_count", "image_count")
@@ -30,6 +33,8 @@ def error_category(message: str | None) -> str | None:
     """``DownloadError`` from ``DownloadError: HTTP 403``; the detail is dropped."""
     if not message:
         return None
+    if message.startswith("No caption client configured for style "):
+        return "No caption client configured for style"
     return message.split(":", 1)[0].strip()[:80] or None
 
 
@@ -56,9 +61,11 @@ def preprocess_record(outcome: PreprocessOutcome) -> dict[str, Any]:
 
 def full_record(outcome: TaskOutcome, *, include_captions: bool = False) -> dict[str, Any]:
     result = outcome.result
+    known_styles = frozenset(list_caption_styles())
     captions = []
     for caption in result.captions:
-        entry: dict[str, Any] = {"style": caption.style, "ok": caption.text is not None}
+        style = caption.style if caption.style in known_styles else UNKNOWN_STYLE
+        entry: dict[str, Any] = {"style": style, "ok": caption.text is not None}
         if caption.text is not None:
             entry["chars"] = len(caption.text)
             if include_captions:

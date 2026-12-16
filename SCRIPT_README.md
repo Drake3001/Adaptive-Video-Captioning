@@ -49,7 +49,7 @@ proportional selection is deterministic and takes no seed. Every combination
 is validated like a pipeline YAML. Per-style caption overrides keep their
 meaning: an omitted key inherits, an explicit `null` stays `null`.
 
-**Report** (`output/benchmarks/bench_<stage>_<sampling>_<timestamp>.json`):
+**Report** (`output/benchmarks/bench_<stage>_<sampling>_<mode>_<timestamp>.json`):
 the effective preprocessing and execution settings of each mode (plus
 inference settings with `--with-inference`), and per run and overall: status
 and `failed_stage` counts, wall time, throughput, and per-stage `n`, mean,
@@ -65,7 +65,7 @@ snapshot of its file, but nothing ties separate runs to the same contents.
 Inspect a report:
 
 ```bash
-uv run python -m benchmarks.show output/benchmarks/bench_preprocess_config_<timestamp>.json
+uv run python -m benchmarks.show output/benchmarks/bench_preprocess_config_both_<timestamp>.json
 uv run python -m benchmarks.show <report> --task demo
 ```
 

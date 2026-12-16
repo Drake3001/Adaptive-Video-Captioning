@@ -92,10 +92,28 @@ def _apply_sampling(data: dict, sampling: Sampling) -> None:
 
 
 def _fix_gaussian_seed(data: dict) -> None:
-    section = data.setdefault("preprocessing", {}).setdefault("sampling", {})
-    method = section.get("method", "adaptive")
-    allocation = (section.get("allocation") or {}).get("method", "gaussian")
-    if method == "adaptive" and allocation == "gaussian" and section.get("seed") is None:
+    if "preprocessing" not in data:
+        data["preprocessing"] = {}
+    preprocessing = data["preprocessing"]
+    if not isinstance(preprocessing, dict):
+        return
+    if "sampling" not in preprocessing:
+        preprocessing["sampling"] = {}
+    section = preprocessing["sampling"]
+    if not isinstance(section, dict):
+        return
+    if "allocation" in section:
+        allocation = section["allocation"]
+        if not isinstance(allocation, dict):
+            return
+        allocation_method = allocation.get("method", "gaussian")
+    else:
+        allocation_method = "gaussian"
+    if (
+        section.get("method", "adaptive") == "adaptive"
+        and allocation_method == "gaussian"
+        and section.get("seed") is None
+    ):
         section["seed"] = DEFAULT_GAUSSIAN_SEED
 
 

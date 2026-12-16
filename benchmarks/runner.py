@@ -32,6 +32,33 @@ def _no_model_clients(**_settings: Any) -> Any:
     raise InferenceDisabled("model inference is disabled for this benchmark")
 
 
+async def _run_once_timed(
+    config: PipelineConfig,
+    tasks: Tasks,
+    *,
+    stage: Stage,
+    videos_dir: Path,
+    download: bool,
+    include_captions: bool = False,
+    videos: VideoSource | None = None,
+    client_factory: Callable[..., Any] | None = None,
+) -> tuple[dict[str, Any], float]:
+    factory = client_factory if stage == "full" else _no_model_clients
+    started = time.perf_counter()
+    async with Pipeline.from_config(
+        config, videos_dir=videos_dir, download=download, videos=videos, client_factory=factory
+    ) as pipeline:
+        if stage == "full":
+            outcomes = await pipeline.run_detailed(tasks)
+            records = [full_record(o, include_captions=include_captions) for o in outcomes]
+        else:
+            records = [preprocess_record(o) for o in await pipeline.preprocess_detailed(tasks)]
+    wall_s = time.perf_counter() - started
+    timings = FULL_TIMINGS if stage == "full" else PREPROCESS_TIMINGS
+    run = {"wall_s": round(wall_s, 4), "summary": summarize(records, wall_s, timings), "tasks": records}
+    return run, wall_s
+
+
 async def run_once(
     config: PipelineConfig,
     tasks: Tasks,
@@ -47,24 +74,27 @@ async def run_once(
 
     ``client_factory`` (``full`` only) defaults to the pipeline's own.
     """
-    factory = client_factory if stage == "full" else _no_model_clients
-    started = time.perf_counter()
-    async with Pipeline.from_config(
-        config, videos_dir=videos_dir, download=download, videos=videos, client_factory=factory
-    ) as pipeline:
-        if stage == "full":
-            outcomes = await pipeline.run_detailed(tasks)
-            records = [full_record(o, include_captions=include_captions) for o in outcomes]
-        else:
-            records = [preprocess_record(o) for o in await pipeline.preprocess_detailed(tasks)]
-    wall_s = time.perf_counter() - started
-    timings = FULL_TIMINGS if stage == "full" else PREPROCESS_TIMINGS
-    return {"wall_s": round(wall_s, 4), "summary": summarize(records, wall_s, timings), "tasks": records}
+    run, _ = await _run_once_timed(
+        config,
+        tasks,
+        stage=stage,
+        videos_dir=videos_dir,
+        download=download,
+        include_captions=include_captions,
+        videos=videos,
+        client_factory=client_factory,
+    )
+    return run
 
 
 def settings(config: PipelineConfig, stage: Stage) -> dict[str, Any]:
     """The effective settings a mode ran with (no paths or secrets are in the config)."""
     data = config.model_dump(mode="json")
+    if stage == "full" and isinstance(config.inference.captions.styles, dict):
+        data["inference"]["captions"]["styles"] = {
+            name: (None if override is None else override.model_dump(mode="json", exclude_unset=True))
+            for name, override in config.inference.captions.styles.items()
+        }
     keep = ("preprocessing", "execution", "inference") if stage == "full" else ("preprocessing", "execution")
     return {key: data[key] for key in keep}
 
@@ -89,11 +119,13 @@ async def run_benchmark(
     modes: dict[str, Any] = {}
     for mode, config in configs.items():
         results = []
+        total_wall_s = 0.0
         for index in range(runs):
-            run = await run_once(
+            run, wall_s = await _run_once_timed(
                 config, tasks, stage=stage, videos_dir=videos_dir, download=download,
                 include_captions=include_captions, videos=videos, client_factory=client_factory,
             )
+            total_wall_s += wall_s
             run["run"] = index + 1
             results.append(run)
             if on_run is not None:
@@ -101,7 +133,7 @@ async def run_benchmark(
         all_records = [record for run in results for record in run["tasks"]]
         modes[mode] = {
             "settings": settings(config, stage),
-            "overall": summarize(all_records, sum(run["wall_s"] for run in results), timings),
+            "overall": summarize(all_records, total_wall_s, timings),
             "runs": results,
         }
     return {

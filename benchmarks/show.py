@@ -1,6 +1,6 @@
 """Print a benchmark report: per-mode summary, optionally one task's records.
 
-    uv run python -m benchmarks.show output/benchmarks/bench_preprocess_config_<stamp>.json
+    uv run python -m benchmarks.show output/benchmarks/bench_preprocess_config_both_<stamp>.json
     uv run python -m benchmarks.show <report> --task v1
 """
 

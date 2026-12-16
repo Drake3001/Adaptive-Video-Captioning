@@ -11,12 +11,15 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from contextlib import redirect_stdout
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from benchmarks import run as run_cli
@@ -28,10 +31,11 @@ from benchmarks.config import (
     benchmark_config,
     mode_configs,
 )
-from benchmarks.report import describe, error_category, summarize
-from benchmarks.runner import run_benchmark
+from benchmarks.report import UNKNOWN_STYLE, describe, error_category, full_record, summarize
+from benchmarks.runner import run_benchmark, run_once, settings
 from video_captioning.config import PipelineConfig
-from video_captioning.pipeline import InvalidTask, VideoTask
+from video_captioning.pipeline import InvalidTask, TaskOutcome, VideoTask
+from video_captioning.schemas import CaptionResult, VideoResult
 from video_captioning.storage import snapshot as snapshot_module
 
 REPO = Path(__file__).resolve().parents[1]
@@ -115,10 +119,48 @@ class ConfigTests(unittest.TestCase):
         config = benchmark_config(_base(), overrides=["preprocessing.sampling.max_frames=16",
                                                      "execution.max_in_flight_tasks=2"])
         self.assertEqual((config.preprocessing.sampling.max_frames, config.execution.max_in_flight_tasks), (16, 2))
-        for bad in ("preprocessing.sampling.max_frames=0", "preprocessing.unknown=1", "no-equals",
-                    "preprocessing.sampling.max_frames=null"):
+        for bad in (
+            "preprocessing.sampling.max_frames=0",
+            "preprocessing.unknown=1",
+            "no-equals",
+            "preprocessing.sampling.max_frames=null",
+            "preprocessing.sampling.allocation=gaussian",
+            "preprocessing.sampling.allocation=null",
+            "preprocessing.sampling=bad",
+            "preprocessing.sampling=null",
+            "preprocessing=bad",
+            "preprocessing=null",
+        ):
             with self.subTest(override=bad), self.assertRaises(BenchmarkConfigError):
-                benchmark_config(_base(), overrides=[bad])  # null: proportional needs a limit
+                benchmark_config(_base(), overrides=[bad])
+
+    def test_full_settings_round_trip_preserves_style_overrides(self) -> None:
+        config = benchmark_config(
+            _base(),
+            overrides=["inference.captions.styles.humorous_non_tech=null"],
+        )
+        dumped = settings(config, "full")
+        self.assertEqual(
+            dumped["inference"]["captions"]["styles"],
+            {
+                "formal": {"temperature": None},
+                "sarcastic": {},
+                "humorous_tech": {"model": "other-model"},
+                "humorous_non_tech": None,
+            },
+        )
+        self.assertEqual(dumped["preprocessing"], config.model_dump(mode="json")["preprocessing"])
+        self.assertEqual(dumped["execution"], config.model_dump(mode="json")["execution"])
+        reloaded = PipelineConfig.from_mapping(dumped)
+        captions = reloaded.inference.captions
+        self.assertIsNone(captions.model_for_style("formal").temperature)
+        self.assertEqual(captions.model_for_style("formal").model, "base-model")
+        self.assertEqual(captions.model_for_style("sarcastic").temperature, 0.5)
+        self.assertEqual(captions.model_for_style("sarcastic").model, "base-model")
+        self.assertEqual(captions.model_for_style("humorous_tech").model, "other-model")
+        self.assertEqual(captions.model_for_style("humorous_tech").temperature, 0.5)
+        self.assertEqual(captions.model_for_style("humorous_non_tech").temperature, 0.5)
+        self.assertEqual(captions.model_for_style("humorous_non_tech").model, "base-model")
 
 
 class AggregateTests(unittest.TestCase):
@@ -146,12 +188,81 @@ class AggregateTests(unittest.TestCase):
 
     def test_error_category_drops_the_detail(self) -> None:
         self.assertEqual(error_category("DownloadError: HTTP 403 for https://x/y?token=t"), "DownloadError")
+        self.assertEqual(
+            error_category("No caption client configured for style 'SECRET_STYLE_NAME'"),
+            "No caption client configured for style",
+        )
+        self.assertEqual(
+            error_category("No caption client configured for style 'https://example.test/v.mp4?token=FAKE'"),
+            "No caption client configured for style",
+        )
         self.assertIsNone(error_category(None))
+
+    def test_full_record_redacts_unknown_styles_for_ok_and_failed_captions(self) -> None:
+        url_style = "https://example.test/v.mp4?token=FAKE"
+        bare_style = "SECRET_STYLE_NAME"
+        outcome = TaskOutcome(
+            result=VideoResult.from_captions(
+                "v1",
+                [
+                    CaptionResult(style="formal", text="hello"),
+                    CaptionResult(style=url_style, text="custom caption"),
+                    CaptionResult(
+                        style=bare_style,
+                        error=f"No caption client configured for style '{bare_style}'",
+                    ),
+                ],
+            )
+        )
+        for include in (False, True):
+            with self.subTest(include_captions=include):
+                record = full_record(outcome, include_captions=include)
+                dumped = json.dumps(record)
+                for needle in (url_style, "example.test", "FAKE", "https", bare_style):
+                    self.assertNotIn(needle, dumped)
+                self.assertEqual([c["style"] for c in record["captions"]], ["formal", UNKNOWN_STYLE, UNKNOWN_STYLE])
+                self.assertEqual("text" in record["captions"][1], include)
+                self.assertEqual(record["captions"][2]["error"], "No caption client configured for style")
+
+    def test_overall_summary_uses_unrounded_wall_time(self) -> None:
+        tasks = [InvalidTask(index=0, task_id="#0", error="bad url")]
+        config = PipelineConfig()
+        ticks = iter([10.0, 10.00002, 20.0, 20.00002, 30.0, 30.00002])
+        fake_time = SimpleNamespace(perf_counter=lambda: next(ticks))
+        with tempfile.TemporaryDirectory() as tmp, patch("benchmarks.runner.time", fake_time):
+            videos_dir = Path(tmp)
+            single = asyncio.run(
+                run_once(config, tasks, stage="preprocess", videos_dir=videos_dir, download=False)
+            )
+            report = asyncio.run(
+                run_benchmark(
+                    {"sequential": config},
+                    tasks,
+                    stage="preprocess",
+                    runs=2,
+                    videos_dir=videos_dir,
+                    download=False,
+                )
+            )
+        self.assertEqual(set(single), {"wall_s", "summary", "tasks"})
+        self.assertEqual(single["wall_s"], 0.0)
+        self.assertEqual(single["summary"]["throughput"]["tasks_per_s"], 50000.0)
+        mode_data = report["modes"]["sequential"]
+        for run in mode_data["runs"]:
+            self.assertEqual(set(run), {"run", "wall_s", "summary", "tasks"})
+            self.assertEqual(run["wall_s"], 0.0)
+        self.assertEqual(mode_data["overall"]["wall_s"], 0.0)
+        self.assertEqual(mode_data["overall"]["throughput"]["tasks_per_s"], 50000.0)
 
 
 class PublicBoundaryTests(unittest.TestCase):
-    ALLOWED = {"video_captioning.config", "video_captioning.pipeline", "video_captioning.storage",
-               "video_captioning.cli_logging"}
+    ALLOWED = {
+        "video_captioning.config",
+        "video_captioning.inference",
+        "video_captioning.pipeline",
+        "video_captioning.storage",
+        "video_captioning.cli_logging",
+    }
 
     def test_benchmarks_import_only_public_modules(self) -> None:
         for path in sorted((REPO / "benchmarks").glob("*.py")):
@@ -172,6 +283,22 @@ class PublicBoundaryTests(unittest.TestCase):
         self.assertEqual(scripts, {"run": "video_captioning.cli:cli"})
         find = tomllib.loads((REPO / "pyproject.toml").read_text())["tool"]["setuptools"]["packages"]["find"]
         self.assertEqual((find["where"], find["include"]), (["src"], ["video_captioning*"]))
+
+    def test_importing_report_does_not_import_openai_or_httpx(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, benchmarks.report; "
+                "leaked = sorted({'openai', 'httpx'} & set(sys.modules)); "
+                "assert not leaked, f'unexpectedly imported: {leaked}'",
+            ],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
 
 class FakeClient:
@@ -287,6 +414,93 @@ class SmokeTests(unittest.TestCase):
                 self.assertIn("analysis_s", clip["metrics"])
                 self.assert_clean(report, captions=include)
 
+    def test_unknown_styles_are_redacted_in_full_reports(self) -> None:
+        url_style = "https://example.test/v.mp4?token=FAKE"
+        bare_style = "SECRET_STYLE_NAME"
+        forbidden = (url_style, "example.test", "token=FAKE", "FAKE", "https", bare_style)
+        config = benchmark_config(
+            PipelineConfig(),
+            sampling="gaussian",
+            overrides=["preprocessing.sampling.max_frames=6"],
+        )
+        configs = mode_configs(config, ("sequential",))
+
+        standalone_tasks = [
+            VideoTask(task_id="url-only", video_url=SECRET_URL.format("clip"), styles=[url_style]),
+            VideoTask(task_id="bare-only", video_url=SECRET_URL.format("clip"), styles=[bare_style]),
+        ]
+        mixed_tasks = [
+            VideoTask(
+                task_id="clip",
+                video_url=SECRET_URL.format("clip"),
+                styles=["formal", url_style, bare_style],
+            ),
+            VideoTask(
+                task_id="only-unknown",
+                video_url=SECRET_URL.format("clip"),
+                styles=[url_style, bare_style],
+            ),
+        ]
+
+        for include in (False, True):
+            for label, batch in (("standalone", standalone_tasks), ("mixed", mixed_tasks)):
+                with self.subTest(case=label, include_captions=include):
+                    self.copies.clear()
+                    report = asyncio.run(
+                        run_benchmark(
+                            configs,
+                            batch,
+                            stage="full",
+                            runs=1,
+                            videos_dir=self.videos,
+                            download=False,
+                            include_captions=include,
+                            client_factory=FakeClient,
+                        )
+                    )
+                    dumped = json.dumps(report)
+                    for needle in forbidden:
+                        self.assertNotIn(needle, dumped)
+
+                    records = {
+                        r["task_id"]: r for r in report["modes"]["sequential"]["runs"][0]["tasks"]
+                    }
+                    if label == "standalone":
+                        for task_id in ("url-only", "bare-only"):
+                            self.assertEqual(
+                                records[task_id]["captions"],
+                                [
+                                    {
+                                        "style": UNKNOWN_STYLE,
+                                        "ok": False,
+                                        "error": "No caption client configured for styles",
+                                    }
+                                ],
+                            )
+                    else:
+                        clip_captions = records["clip"]["captions"]
+                        self.assertEqual(clip_captions[0]["style"], "formal")
+                        self.assertTrue(clip_captions[0]["ok"])
+                        self.assertEqual(
+                            clip_captions[1:],
+                            [
+                                {
+                                    "style": UNKNOWN_STYLE,
+                                    "ok": False,
+                                    "error": "No caption client configured for style",
+                                },
+                                {
+                                    "style": UNKNOWN_STYLE,
+                                    "ok": False,
+                                    "error": "No caption client configured for style",
+                                },
+                            ],
+                        )
+                        self.assertEqual(
+                            [c["style"] for c in records["only-unknown"]["captions"]],
+                            [UNKNOWN_STYLE, UNKNOWN_STYLE],
+                        )
+
     def test_command_line_writes_a_report_and_show_reads_it(self) -> None:
         tasks = self.videos.parent / "tasks.json"
         tasks.write_text(json.dumps([{"task_id": "clip", "video_url": SECRET_URL.format("clip")}]))
@@ -296,7 +510,7 @@ class SmokeTests(unittest.TestCase):
                                  "--mode", "sequential", "--sampling", "proportional",
                                  "--set", "preprocessing.sampling.max_frames=4", "--output-dir", str(out)])
         self.assertEqual(code, 0)
-        [report_path] = out.glob("bench_preprocess_proportional_*.json")
+        [report_path] = out.glob("bench_preprocess_proportional_sequential_*.json")
         self.assertIn("[sequential] sampling=adaptive/proportional", printed.getvalue())
         report = json.loads(report_path.read_text())
         self.assertEqual(list(report["modes"]), ["sequential"])
@@ -311,9 +525,67 @@ class CommandLineErrorTests(unittest.TestCase):
     def test_invalid_arguments_and_overrides_are_rejected(self) -> None:
         with redirect_stdout(StringIO()), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit):
             run_cli.parse_args(["--include-captions"])
-        with patch("sys.stderr", StringIO()) as err:
-            self.assertEqual(run_cli.main(["--set", "preprocessing.reading.max_dim=1"]), 2)
-        self.assertIn("max_dim", err.getvalue())
+        for bad, expected in (
+            ("preprocessing.reading.max_dim=1", "max_dim"),
+            ("preprocessing.sampling.allocation=gaussian", "allocation"),
+            ("preprocessing.sampling=bad", "sampling"),
+            ("preprocessing.sampling=null", "sampling"),
+        ):
+            with self.subTest(override=bad), patch("sys.stderr", StringIO()) as err:
+                self.assertEqual(run_cli.main(["--set", bad]), 2)
+                self.assertIn(expected, err.getvalue())
+
+    def test_report_filenames_do_not_collide_under_frozen_clock(self) -> None:
+        fixed = datetime(2026, 12, 16, 1, 2, 3, tzinfo=UTC)
+        frozen_clock = SimpleNamespace(now=lambda tz=None: fixed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "tasks.json"
+            tasks.write_text("[]", encoding="utf-8")
+            videos = root / "videos"
+            videos.mkdir()
+
+            diff_out = root / "diff-modes"
+            with patch.object(run_cli, "datetime", frozen_clock), redirect_stdout(StringIO()):
+                for mode in ("sequential", "parallel"):
+                    code = run_cli.main(
+                        [
+                            "--tasks", str(tasks),
+                            "--videos-dir", str(videos),
+                            "--skip-download",
+                            "--mode", mode,
+                            "--output-dir", str(diff_out),
+                        ]
+                    )
+                    self.assertEqual(code, 0)
+            self.assertEqual(
+                sorted(p.name for p in diff_out.glob("*.json")),
+                [
+                    "bench_preprocess_config_parallel_20261216_010203.json",
+                    "bench_preprocess_config_sequential_20261216_010203.json",
+                ],
+            )
+
+            same_out = root / "same-mode"
+            with patch.object(run_cli, "datetime", frozen_clock), redirect_stdout(StringIO()):
+                for _ in range(2):
+                    code = run_cli.main(
+                        [
+                            "--tasks", str(tasks),
+                            "--videos-dir", str(videos),
+                            "--skip-download",
+                            "--mode", "sequential",
+                            "--output-dir", str(same_out),
+                        ]
+                    )
+                    self.assertEqual(code, 0)
+            self.assertEqual(
+                sorted(p.name for p in same_out.glob("*.json")),
+                [
+                    "bench_preprocess_config_sequential_20261216_010203.json",
+                    "bench_preprocess_config_sequential_20261216_010203_2.json",
+                ],
+            )
 
 
 if __name__ == "__main__":

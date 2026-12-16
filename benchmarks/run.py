@@ -30,6 +30,15 @@ from video_captioning.storage import read_tasks, write_json
 DEFAULT_OUTPUT_DIR = Path("output/benchmarks")
 
 
+def _unique_report_path(output_dir: Path, stem: str) -> Path:
+    candidate = output_dir / f"{stem}.json"
+    suffix = 2
+    while candidate.exists() or candidate.is_symlink():
+        candidate = output_dir / f"{stem}_{suffix}.json"
+        suffix += 1
+    return candidate
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m benchmarks.run", description=__doc__.split("\n\n")[0])
     parser.add_argument("--config", type=Path, help="pipeline YAML (default: as the run command)")
@@ -80,7 +89,8 @@ def main(argv: list[str] | None = None) -> int:
         include_captions=args.include_captions,
     ))
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    path = write_json(report, args.output_dir / f"bench_{stage}_{args.sampling}_{stamp}.json")
+    stem = f"bench_{stage}_{args.sampling}_{args.mode}_{stamp}"
+    path = write_json(report, _unique_report_path(args.output_dir, stem))
     print(format_summary(report))
     print(f"report: {path}")
     return 0

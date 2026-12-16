@@ -10,6 +10,7 @@ from typing import Annotated
 
 import structlog
 import typer
+from pydantic import ValidationError
 
 from video_captioning.cli.paths import DEFAULT_VIDEOS_DIR
 from video_captioning.config import (
@@ -77,6 +78,49 @@ async def _execute_pipeline(
         return await pipeline.run(entries)
 
 
+def _run_pipeline(
+    config: str | Path | None = None,
+    tasks: str | Path | None = None,
+    output: str | Path | None = None,
+    videos_dir: str | Path | None = None,
+    skip_download: bool = False,
+    *,
+    stage: list[str] | None = None,
+) -> list[VideoResult]:
+    import video_captioning.cli as cli_pkg
+
+    if stage is not None:
+        stage[0] = "config"
+    project_root = cli_pkg._project_root()
+    cfg = load_pipeline_config(
+        Path(config) if config is not None else None,
+        project_root=project_root,
+    )
+    tasks_path = Path(tasks) if tasks is not None else cli_pkg._default_tasks_path(project_root)
+    output_path = Path(output) if output is not None else cli_pkg._default_output_path(project_root)
+    videos_path = Path(videos_dir) if videos_dir is not None else project_root / DEFAULT_VIDEOS_DIR
+
+    if stage is not None:
+        stage[0] = "input"
+    entries = read_tasks(tasks_path)
+
+    if stage is not None:
+        stage[0] = "pipeline"
+    results = asyncio.run(_execute_pipeline(cfg, entries, videos_path, download=not skip_download))
+
+    if stage is not None:
+        stage[0] = "output"
+    write_results(results, output_path)
+    log.info(
+        "pipeline_complete",
+        task_count=len(results),
+        failed=sum(result.status == "failed" for result in results),
+        partial=sum(result.status == "partial" for result in results),
+        output_path=str(output_path),
+    )
+    return results
+
+
 def run_pipeline(
     config: str | Path | None = None,
     tasks: str | Path | None = None,
@@ -87,35 +131,17 @@ def run_pipeline(
     """Load configuration and tasks, run the pipeline, and write the results JSON.
 
     Default paths are resolved relative to the project root (with container mounts
-    taking precedence when present); explicit paths are resolved relative to the
-    current working directory and must exist when required.
+    taking precedence when present). Explicit relative config paths are checked in
+    the current working directory and then the project root; explicit task, output,
+    and video paths are resolved relative to the current working directory.
     """
-    import video_captioning.cli as cli_pkg
-
-    project_root = cli_pkg._project_root()
-    cfg = load_pipeline_config(
-        Path(config) if config is not None else None,
-        project_root=project_root,
+    return _run_pipeline(
+        config=config,
+        tasks=tasks,
+        output=output,
+        videos_dir=videos_dir,
+        skip_download=skip_download,
     )
-    tasks_path = Path(tasks) if tasks is not None else cli_pkg._default_tasks_path(project_root)
-    output_path = Path(output) if output is not None else cli_pkg._default_output_path(project_root)
-    videos_path = Path(videos_dir) if videos_dir is not None else project_root / DEFAULT_VIDEOS_DIR
-
-    entries = read_tasks(tasks_path)
-    results = asyncio.run(_execute_pipeline(cfg, entries, videos_path, download=not skip_download))
-    try:
-        write_results(results, output_path)
-    except OSError as error:
-        error._cli_stage = "output"  # type: ignore[attr-defined]
-        raise
-    log.info(
-        "pipeline_complete",
-        task_count=len(results),
-        failed=sum(result.status == "failed" for result in results),
-        partial=sum(result.status == "partial" for result in results),
-        output_path=str(output_path),
-    )
-    return results
 
 
 @app.command("run")
@@ -160,19 +186,35 @@ def run_command(
     import video_captioning.cli as cli_pkg
 
     cli_pkg.configure_cli_logging()
+    stage = ["config"]
     try:
-        cli_pkg.run_pipeline(
-            config=config,
-            tasks=tasks,
-            output=output,
-            videos_dir=videos_dir,
-            skip_download=skip_download,
-        )
-    except (ConfigError, ModelConfigError, ValueError) as error:
+        if cli_pkg.run_pipeline is run_pipeline:
+            _run_pipeline(
+                config=config,
+                tasks=tasks,
+                output=output,
+                videos_dir=videos_dir,
+                skip_download=skip_download,
+                stage=stage,
+            )
+        else:
+            cli_pkg.run_pipeline(
+                config=config,
+                tasks=tasks,
+                output=output,
+                videos_dir=videos_dir,
+                skip_download=skip_download,
+            )
+    except (ConfigError, ModelConfigError) as error:
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(code=2) from None
+    except ValueError as error:
+        if stage[0] in {"config", "input"}:
+            typer.echo(f"error: {error}", err=True)
+            raise typer.Exit(code=2) from None
+        raise
     except OSError as error:
-        code = 1 if getattr(error, "_cli_stage", None) == "output" else 2
+        code = 1 if stage[0] == "output" else 2
         typer.echo(f"error: {error}", err=True)
         raise typer.Exit(code=code) from None
 
@@ -206,7 +248,14 @@ def _resolve_preprocessing_config(
     if upload_mode is not None:
         encoding = data.setdefault("encoding", {})
         encoding["upload_mode"] = upload_mode.value
-    return PreprocessingConfig.model_validate(data)
+    try:
+        return PreprocessingConfig.model_validate(data)
+    except ValidationError as error:
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or '<root>'}: {item['msg']}"
+            for item in error.errors(include_url=False)
+        )
+        raise ConfigError(f"Invalid preprocessing settings: {details}") from error
 
 
 @app.command("preprocess")

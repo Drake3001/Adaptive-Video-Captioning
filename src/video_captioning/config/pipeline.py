@@ -177,7 +177,7 @@ class PipelineConfig(_Section):
         path = Path(path)
         try:
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except OSError as error:
+        except (OSError, UnicodeDecodeError) as error:
             raise ConfigError(f"Cannot read pipeline config {path}: {error}") from error
         except yaml.YAMLError as error:
             raise ConfigError(f"Invalid YAML in {path}: {error}") from error
@@ -197,7 +197,7 @@ class PipelineConfig(_Section):
             raise ConfigError(f"Invalid pipeline config ({source}): {details}") from error
 
 
-def resolve_config_path(path: Path | None, project_root: Path) -> Path:
+def resolve_config_path(path: str | Path | None, project_root: Path) -> Path:
     """Resolve the pipeline YAML path.
 
     With no path, a config mounted at ``/config/pipeline.yaml`` takes precedence
@@ -213,11 +213,13 @@ def resolve_config_path(path: Path | None, project_root: Path) -> Path:
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
+        if candidate.is_dir():
+            raise ConfigError(f"Pipeline config path is a directory, not a file: {candidate}")
     raise ConfigError(f"Pipeline config not found: {path}")
 
 
 def load_pipeline_config(
-    path: Path | None = None, *, project_root: Path | None = None
+    path: str | Path | None = None, *, project_root: Path | None = None
 ) -> PipelineConfig:
     """Resolve ``path`` (see :func:`resolve_config_path`) and load it."""
     return PipelineConfig.from_yaml(resolve_config_path(path, project_root or Path.cwd()))

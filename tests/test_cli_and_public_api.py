@@ -335,6 +335,27 @@ class ConfigValidateCliTests(unittest.TestCase):
         self.assertEqual(missing_default.exit_code, 2)
         self.assertIn("Pipeline config not found", missing_default.stderr)
 
+    def test_validate_non_utf8_binary_and_directory_fail_cleanly(self) -> None:
+        binary_yaml = self.tmp / "binary.yaml"
+        binary_yaml.write_bytes(b"\xff\xfe\x00bad")
+        with self.assertRaises(ConfigError):
+            PipelineConfig.from_yaml(binary_yaml)
+        binary_res = self.runner.invoke(cli_module.app, ["config", "validate", str(binary_yaml)])
+        self.assertEqual(binary_res.exit_code, 2)
+        self.assertIn("error:", binary_res.stderr)
+        self.assertNotIn("Traceback", binary_res.stderr + binary_res.stdout)
+
+        cfg_dir = self.tmp / "dir.yaml"
+        cfg_dir.mkdir()
+        dir_res = self.runner.invoke(cli_module.app, ["config", "validate", str(cfg_dir)])
+        self.assertEqual(dir_res.exit_code, 2)
+        self.assertIn("directory", dir_res.stderr)
+
+    def test_load_pipeline_config_accepts_str_path(self) -> None:
+        with chdir(REPO_ROOT):
+            cfg = load_pipeline_config("config/pipeline.example.yaml")
+        self.assertEqual(cfg.preprocessing.encoding.upload_mode, "grid")
+
     def test_validate_does_not_import_openai_or_httpx_in_clean_process(self) -> None:
         code = """
 import json, structlog, sys
@@ -443,7 +464,8 @@ class PreprocessCliTests(unittest.TestCase):
             ["preprocess", str(self.video), "--method", "uniform", "--max-frames", "0"],
         )
         self.assertEqual(bad_max_frames.exit_code, 2)
-        self.assertIn("error:", bad_max_frames.stderr)
+        self.assertIn("max_frames", bad_max_frames.stderr)
+        self.assertNotIn("errors.pydantic.dev", bad_max_frames.stderr)
 
     def test_preprocess_does_not_import_openai_or_httpx_in_clean_process(self) -> None:
         code = f"""
@@ -591,6 +613,20 @@ class RunCliTests(unittest.TestCase):
                     tasks=self.tasks_path,
                     output=dir_output,
                 )
+
+        # 5. Unexpected ValueError during pipeline execution is not reported as input/config error (code 2).
+        failing_cm = self._mock_pipeline([])
+        failing_cm.__aenter__.return_value.run = AsyncMock(side_effect=ValueError("internal bug"))
+        with (
+            patch("video_captioning.cli.configure_cli_logging"),
+            patch("video_captioning.cli.main.Pipeline.from_config", return_value=failing_cm),
+        ):
+            res_internal = self.runner.invoke(
+                cli_module.app,
+                ["run", "--config", str(self.config_path), "--tasks", str(self.tasks_path)],
+            )
+        self.assertEqual(res_internal.exit_code, 1)
+        self.assertIsInstance(res_internal.exception, ValueError)
 
     def test_project_root_resolves_repo_even_from_external_cwd(self) -> None:
         with chdir(self.tmp):

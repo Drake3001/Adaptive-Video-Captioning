@@ -3,7 +3,7 @@
 #
 # This file holds processing settings only:
 #   - tasks, output and video paths are CLI arguments (`--tasks`, `--output`,
-#     `--videos_dir`, `--skip_download`);
+#     `--videos-dir`, `--skip-download`);
 #   - API keys come from the environment or credentials/.env
 #     (OPENROUTER_API_KEY, FIREWORKS_API_KEY), never from YAML.
 # Validating this file needs no API keys.

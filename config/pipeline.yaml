@@ -1,6 +1,6 @@
 # Team configuration. Paths are CLI arguments, e.g.:
-#   uv run run --config config/pipeline.yaml --tasks input/tasks2.json \
-#     --output output/output48_frames_shop.json --skip_download
+#   uv run video-caption run --config config/pipeline.yaml --tasks input/tasks2.json \
+#     --output output/output48_frames_shop.json --skip-download
 # Requires FIREWORKS_API_KEY and OPENROUTER_API_KEY in the environment or credentials/.env.
 
 preprocessing:

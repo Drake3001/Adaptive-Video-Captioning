@@ -1,32 +1,35 @@
 [project]
-name = "amd"
+name = "video-captioning"
 version = "0.1.0"
-description = "Add your description here"
+description = "Generate styled video captions from visual analysis"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "fire>=0.7.0",
-    "google-api-python-client>=2.0.0",
-    "google-auth>=2.0.0",
-    "google-auth-oauthlib>=1.0.0",
+    "typer>=0.15.0",
     "openai>=2.45.0",
     "python-dotenv>=1.0.0",
     "structlog>=24.0.0",
     "opencv-python-headless>=4.8.0",
     "numpy>=1.26.0",
     "pyyaml>=6.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.4",
 ]
 
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["video_captioning*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"video_captioning.inference.prompts" = ["video_analysis/*.md", "caption_generation/*.md"]
 
 [project.scripts]
-upload-drive = "file_io.upload_cli:cli"
-show-output = "file_io.show_output:cli"
-bench = "preprocessing.bench:cli"
-bench2 = "model_client.bench:cli"
-run = "main:cli"
+video-caption = "video_captioning.cli:cli"

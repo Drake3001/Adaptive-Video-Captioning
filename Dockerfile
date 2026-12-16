@@ -10,17 +10,23 @@ WORKDIR /app
 ENV UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1
 
-# Install locked dependencies only (do not build/install the project package)
+# Cache locked dependencies before installing the application.
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project --no-dev
 
-# App code + baked pipeline config (NO credentials, videos, or test data)
-COPY src/ ./src/
-COPY config/ ./config/
+# Install the package and its prompt resources (no credentials or task data).
+COPY README.md ./
+COPY src/video_captioning/ ./src/video_captioning/
+RUN uv sync --frozen --no-dev --no-editable
+COPY config/pipeline.example.yaml ./config/pipeline.yaml
 
 ENV PATH="/app/.venv/bin:$PATH" \
-    PYTHONPATH="/app/src" \
     PYTHONUNBUFFERED=1
 
-# main.py reads /input/tasks.json and writes /output/results.json
-CMD ["python", "src/main.py"]
+# Runtime contract (see README "Docker"):
+#   /input/tasks.json      -> default --tasks when present
+#   /output/results.json   -> default --output when /output is mounted
+#   /config/pipeline.yaml  -> optional mounted config (overrides the baked one)
+# API keys are NOT baked into the image; pass them at runtime, e.g.
+#   docker run --env-file credentials/.env ...   or   -e OPENROUTER_API_KEY -e FIREWORKS_API_KEY
+CMD ["video-caption", "run"]

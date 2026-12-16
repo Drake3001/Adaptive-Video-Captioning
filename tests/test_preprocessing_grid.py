@@ -2,8 +2,8 @@ import unittest
 
 import numpy as np
 
-from preprocessing.types import Frame
-from preprocessing.vlm_output.grid import GridImage, frames_to_b64_list, frames_to_grid_b64
+from video_captioning.preprocessing.types import Frame
+from video_captioning.preprocessing.encoding import GridImage, frames_to_b64_list, frames_to_grid_b64
 
 
 class GridImageTests(unittest.TestCase):

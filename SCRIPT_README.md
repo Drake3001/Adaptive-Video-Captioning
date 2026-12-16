@@ -1,176 +1,130 @@
-# Scripts
+# CLI and Benchmark Reference
 
-All commands are run from the project root (`AMD/`).
-
-Install dependencies and register scripts first:
+Run these commands from the repository root after installing locked dependencies:
 
 ```bash
-uv sync
+uv sync --frozen
 ```
 
 ---
 
-## `bench`
+## Pipeline CLI: `video-caption`
 
-**Purpose:** Benchmark the preprocessing pipeline for all tasks in `tasks.json`. Optionally downloads videos (renamed to `{task_id}.mp4`), preprocesses each video sequentially, and writes a JSON timing report to `output/processing/`.
-
-**Defined in:** `pyproject.toml` → `[project.scripts]`
-
-**Usage:**
+**Defined in:** `video_captioning.cli:cli` (installed as `video-caption`, and also available via `python -m video_captioning`).
 
 ```bash
-uv run bench
-uv run bench --tasks input/tasks.json
-uv run bench --skip_download=True
-uv run bench --fps 2 --max_dim 384 --prune_threshold 8 --grid_cols 3 --grid_rows 3
-uv run bench --runs 3
-uv run bench --help
+uv run video-caption --help
+uv run python -m video_captioning --help
 ```
 
-**Arguments:**
+### `video-caption run`
 
-| Argument | Type | Default | Description |
-|----------|------|---------|-------------|
-| `--tasks` | str | `input/tasks.json` | Path to tasks JSON file (always read) |
-| `--videos_dir` | str | `videos` | Directory for downloaded videos |
-| `--output_dir` | str | `output` | Base output directory; reports go to `output/processing/` |
-| `--fps` | float | `1.0` | Target frames per second to sample |
-| `--max_dim` | int | `512` | Max longest edge when resizing frames |
-| `--prune_threshold` | float | `5.0` | Min mean abs-diff to keep a frame (drops near-duplicates) |
-| `--grid_cols` | int | `4` | Columns in each base64 grid montage |
-| `--grid_rows` | int | `4` | Rows in each base64 grid montage |
-| `--max_frames` | int | `240` | Safety cap on sampled frames |
-| `--skip_download` | bool | `False` | Skip download; assume `videos/{task_id}.ext` exists |
-| `--runs` | int | `1` | Repeat full benchmark N times |
+**Purpose:** Run the end-to-end captioning pipeline — load and validate the pipeline YAML and tasks JSON, download or resolve local videos, sample and encode frames (`grid` or `frames` mode), execute VLM analysis and per-style caption requests, and write the input-ordered results JSON.
 
-**Output:** `output/processing/bench_YYYYMMDD_HHMMSS.json` with run parameters, per-video metadata, frame/grid counts, and per-phase timings.
+```bash
+uv run video-caption run --config config/pipeline.example.yaml
+uv run video-caption run --tasks input/tasks2.json --output output/results.json --skip-download
+uv run python -m video_captioning run --config config/pipeline.yaml --videos-dir /data/videos --skip-download
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `--config` | path | `/config/pipeline.yaml` if mounted, else `config/pipeline.yaml` | Pipeline YAML (processing settings only); an explicit path must exist |
+| `--tasks` | path | `/input/tasks.json` if present, else `input/tasks.json` | Tasks JSON array |
+| `--output` | path | `/output/results.json` if `/output` exists, else `output/results.json` | Results JSON output file |
+| `--videos-dir` | path | `videos/` | Download directory or location of existing local videos |
+| `--skip-download` | flag | `False` | Read existing `{videos_dir}/{task_id}{ext}` files instead of downloading |
+
+Default paths are resolved relative to the project root (`/app` in Docker); explicit relative paths resolve against the current working directory. API keys and provider fallbacks come from the environment or `credentials/.env`. Exits `0` when results are written (individual task failures are recorded in the output JSON), `2` on invalid configuration or unreadable inputs, and `1` if writing the output file fails.
 
 ---
 
-## `upload-drive`
+### `video-caption preprocess`
 
-**Purpose:** Upload JSON output files to Google Drive using OAuth. After each successful upload, local files are deleted to avoid duplicate uploads.
-
-**Defined in:** `pyproject.toml` → `[project.scripts]`
-
-### One-time setup
-
-1. Enable **Google Drive API** in Google Cloud Console.
-2. Create an **OAuth client ID** (Desktop app) and save the JSON as `credentials/oauth-client.json`.
-3. Copy `credentials/.env.example` to `credentials/.env` and set your target folder:
-
-```env
-GOOGLE_DRIVE=https://drive.google.com/drive/folders/YOUR_FOLDER_ID
-GDRIVE_OAUTH_CLIENT_FILE=credentials/oauth-client.json
-GDRIVE_OAUTH_TOKEN_FILE=credentials/token.json
-```
-
-4. Authorize once (opens browser):
+**Purpose:** Preprocess a single local video offline (decode, sample, prune for `uniform`, and encode JPEG grids or frames) and print a summary line. Needs no API keys, configures no logging, and does not import HTTP/model SDKs (`adaptive` requires `ffmpeg` and `ffprobe` on `PATH`).
 
 ```bash
-uv run upload-drive login
+uv run video-caption preprocess videos/v1.mp4
+uv run video-caption preprocess videos/v1.mp4 --method uniform --upload-mode frames --max-frames 16
+uv run video-caption preprocess videos/v1.mp4 --config config/pipeline.example.yaml --upload-mode grid
 ```
 
-### Commands
+| Argument / Option | Required | Default | Description |
+|-------------------|----------|---------|-------------|
+| `VIDEO` | yes | — | Local video file to preprocess |
+| `--config` | no | built-in `PreprocessingConfig()` | Optional pipeline YAML providing base preprocessing settings |
+| `--method` | no | from `--config` or `adaptive` | `adaptive` or `uniform` (switching to `uniform` clears adaptive-only `allocation`, `scoring`, and `seed` settings from `--config`) |
+| `--upload-mode` | no | from `--config` or `grid` | `grid` or `frames` |
+| `--max-frames` | no | from `--config` or `240` | Maximum number of frames to sample |
 
-```bash
-# Validate OAuth config, token, and folder access
-uv run upload-drive check
-
-# Upload all *.json from a local directory
-uv run upload-drive upload --output_dir output
-uv run upload-drive upload --output_dir output/processing --subfolder_name bench_results
-
-# Help
-uv run upload-drive upload --help
-```
-
-**Subcommands:**
-
-| Subcommand | Description |
-|------------|-------------|
-| `login` | Sign in via browser and save OAuth token to `credentials/token.json` |
-| `check` | Verify `.env`, OAuth client/token, and access to the target Drive folder |
-| `upload` | Upload all `*.json` files from `--output_dir` to Drive |
-
-**Upload arguments:**
-
-| Argument | Type | Default | Description |
-|----------|------|---------|-------------|
-| `--output_dir` | str | `output` | Local directory containing JSON files to upload |
-| `--subfolder_name` | str | *(none)* | Optional subfolder created under `GOOGLE_DRIVE` |
-
-### Example end-to-end flow
-
-```bash
-# 1. Run benchmark (writes JSON to output/processing/)
-uv run bench
-
-# 2. Upload benchmark results to Drive
-uv run upload-drive upload --output_dir output/processing --subfolder_name bench_results
-```
-
-Or with the `main` demo output:
-
-```bash
-uv run python src/main.py
-uv run upload-drive upload --output_dir output
-```
-
-**Notes:**
-- Only top-level `*.json` files in `--output_dir` are uploaded (not nested subdirectories).
-- Re-run `uv run upload-drive login` if the token expires or scopes change.
+Prints `<video>: <count> frames -> <grids> grids / <frames> frames, duration=<sec>s, size=<W>x<H>` and does not write encoded images to disk. Exits `0` on success, `2` on invalid configuration/options, and `1` on `PreprocessingError`. From Python, call `VideoProcessor(PreprocessingConfig(...)).process(path)` imported from `video_captioning` to obtain the encoded images and metadata.
 
 ---
 
-## `main`
+### `video-caption config validate`
 
-**Purpose:** Demo script for the `file_io` module. Reads `input/tasks.json` and writes a timestamped JSON file to `output/`.
-
-**Defined in:** `src/main.py` (not registered in `pyproject.toml`)
-
-**Usage:**
+**Purpose:** Validate a pipeline YAML file offline without API keys, network access, logging side effects, or HTTP/model SDK imports.
 
 ```bash
-uv run python src/main.py
+uv run video-caption config validate
+uv run video-caption config validate config/pipeline.example.yaml
 ```
 
-**Arguments:** None.
+| Argument | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `PATH` | no | `/config/pipeline.yaml` if mounted, else `config/pipeline.yaml` | Pipeline YAML path to validate |
+
+Prints the resolved path and effective summary (`sampling`, `upload_mode`, `prompt`, `styles`) and exits `0`, or writes `error: ...` to `stderr` and exits `2`.
 
 ---
 
-## `preprocessing.preprocessing`
+## Benchmarks: `python -m benchmarks.run` and `python -m benchmarks.show`
 
-**Purpose:** Run the full preprocessing pipeline once for a single task — sample+downscale, prune, and build in-memory base64 grids.
-
-**Defined in:** `src/preprocessing/preprocessing.py` (`__main__`)
-
-**Usage:**
+**Purpose:** Measure the pipeline across a tasks file. The benchmark tools live in the top-level `benchmarks/` directory of the source checkout (they are not part of the installed wheel) and drive the public `Pipeline` API (`preprocess_detailed`, or `run_detailed` with `--with-inference`).
 
 ```bash
-uv run python -m preprocessing.preprocessing v1 videos/v1.mp4
+uv run python -m benchmarks.run --tasks input/tasks.json --skip-download
+uv run python -m benchmarks.run --sampling proportional --set preprocessing.sampling.max_frames=16
+uv run python -m benchmarks.run --mode sequential --runs 3
+uv run python -m benchmarks.run --with-inference          # calls the configured models; may incur charges
+uv run python -m benchmarks.run --help
 ```
 
-**Arguments:**
+By default only fetching and preprocessing are measured: no model client is created and no API key is needed. `--with-inference` runs VLM analysis and styled captioning as well.
 
-| Argument | Required | Description |
-|----------|----------|-------------|
-| `task_id` | yes | Task identifier |
-| `video_path` | yes | Path to the local video file |
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--config` | as `video-caption run` | Base pipeline YAML; its settings are preserved |
+| `--tasks` | `input/tasks.json` | Tasks JSON |
+| `--videos-dir` | `videos` | Download directory or location of local videos |
+| `--skip-download` | off | Read existing `{task_id}{ext}` files instead of downloading |
+| `--mode` | `both` | `sequential` (one video at a time, every stage limit `1`), `parallel` (configured `execution`), or `both` |
+| `--sampling` | `config` | `uniform`, `gaussian`, `proportional`, or `config` to keep the YAML's choice |
+| `--set KEY=VALUE` | none | Override a config value (YAML syntax, repeatable), e.g. `preprocessing.reading.max_dim=384` |
+| `--runs` | `1` | Repetitions per mode (`>= 1`) |
+| `--with-inference` | off | Run the full pipeline (VLM analysis and captions) |
+| `--include-captions` | off | Keep caption texts in the report (requires `--with-inference`) |
+| `--output-dir` | `output/benchmarks` | Directory for JSON reports |
 
-Processed output is held in memory (base64 grids). Use `preprocessing.api.preprocess()` from Python code for the public interface.
+Both modes use identical settings except `execution`. Gaussian selection uses fixed seed `0` unless the YAML or `--set` supplies one; proportional selection is deterministic and takes no seed. Every effective configuration is re-validated through `PipelineConfig`, preserving per-style caption overrides (omitted keys inherit; explicit `null` remains `null`).
+
+**Report** (`output/benchmarks/bench_<stage>_<sampling>_<mode>_<timestamp>.json`, suffixed `_2`, `_3`, ... on collision): records effective preprocessing and execution settings per mode (plus inference settings under `--with-inference`), status and `failed_stage` counts, wall time, throughput, and per-stage `n`, mean, median, p95 (nearest rank), and max. Statistics include only tasks with a measurement (`n`); failed tasks without one are counted separately and never averaged in as zeros. Reports omit URLs, file paths, secrets, prompts, raw error details (keeping only the error category), unrecognized style names (recorded as `<unknown>`), and caption texts (unless `--include-captions` is passed).
+
+Keep `videos/` and the tasks file unchanged across comparison runs: each fetch reads an isolated snapshot, so separate runs are only comparable when the underlying files stay fixed.
+
+Inspect a saved report:
+
+```bash
+uv run python -m benchmarks.show output/benchmarks/bench_preprocess_config_both_<timestamp>.json
+uv run python -m benchmarks.show <report> --task demo
+```
+
+See [`test_suite.txt`](test_suite.txt) for manual benchmark recipes.
 
 ---
 
-## Adding a new script
+## Adding a New CLI Subcommand or Script
 
-1. Add a `cli()` entry point (or similar) in your module.
-2. Register it in `pyproject.toml`:
-
-```toml
-[project.scripts]
-my-script = "mypackage.mymodule:cli"
-```
-
-3. Run `uv sync` to install the new script.
-4. Document it in this file.
+1. Add a Typer command on `app` (or a sub-Typer group) in `src/video_captioning/cli/main.py`, or register a separate entry point under `[project.scripts]` in `pyproject.toml`.
+2. Run `uv sync` to refresh installed entry points in `.venv/bin`.
+3. Document the command and its options in this file and add tests in `tests/`.

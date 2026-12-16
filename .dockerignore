@@ -1,16 +1,35 @@
+# VCS / local tooling
 .git
+.gitignore
 .venv
-credentials/
-videos/
-output/
-input/
-tests/
-test_videos_tmp/
-*.mp4
 __pycache__/
 *.py[cod]
 *.egg-info/
 .python-version
-README.md
+
+# Credentials: never bake secrets into images; pass them at runtime (--env-file / -e)
+credentials/
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+token.json
+oauth-client*.json
+client_secret*.json
+service-account*.json
+
+# Data and outputs
+videos/
+output/
+input/
+test_videos_tmp/
+*.mp4
+
+# Not needed in the image
+tests/
+Dockerfile*
 SCRIPT_README.md
+docs/
 test_suite.txt

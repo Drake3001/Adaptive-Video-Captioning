@@ -1,11 +1,11 @@
 [project]
-name = "amd"
+name = "video-captioning"
 version = "0.1.0"
 description = "Generate styled video captions from visual analysis"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "fire>=0.7.0",
+    "typer>=0.15.0",
     "openai>=2.45.0",
     "python-dotenv>=1.0.0",
     "structlog>=24.0.0",
@@ -32,4 +32,4 @@ namespaces = false
 "video_captioning.inference.prompts" = ["video_analysis/*.md", "caption_generation/*.md"]
 
 [project.scripts]
-run = "video_captioning.cli:cli"
+video-caption = "video_captioning.cli:cli"

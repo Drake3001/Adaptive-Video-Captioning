@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import openai
+from typer.testing import CliRunner
 
 from video_captioning import cli as main
 from video_captioning import config as workflow_config
@@ -193,11 +194,25 @@ inference:
         return config_path
 
     def _run(self, config_path: Path, **kwargs: Any) -> None:
-        """Run the CLI with run-time paths inside the temporary directory."""
-        kwargs.setdefault("tasks", str(self.tasks_path))
-        kwargs.setdefault("output", str(self.tmp / "out" / "results.json"))
-        kwargs.setdefault("videos_dir", str(self.tmp / "videos"))
-        main.main(config=str(config_path), **kwargs)
+        """Run the ``video-caption run`` CLI with run-time paths inside the temporary directory."""
+        tasks = kwargs.pop("tasks", str(self.tasks_path))
+        output = kwargs.pop("output", str(self.tmp / "out" / "results.json"))
+        videos_dir = kwargs.pop("videos_dir", str(self.tmp / "videos"))
+        skip_download = kwargs.pop("skip_download", False)
+        self.assertEqual(kwargs, {})
+
+        args = [
+            "run",
+            "--config", str(config_path),
+            "--tasks", str(tasks),
+            "--output", str(output),
+            "--videos-dir", str(videos_dir),
+        ]
+        if skip_download:
+            args.append("--skip-download")
+
+        result = CliRunner().invoke(main.app, args)
+        self.assertEqual(result.exit_code, 0, result.stderr or result.stdout)
 
     def _read_results(self, path: Path) -> list[dict[str, Any]]:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -397,7 +412,8 @@ inference:
             patch("video_captioning.cli.CONTAINER_OUTPUT_PATH", container_output),
             patch("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", mounted_config),
         ):
-            main.main()  # default --config: mounted /config/pipeline.yaml must win
+            result = CliRunner().invoke(main.app, ["run"])  # default --config: mounted /config/pipeline.yaml must win
+            self.assertEqual(result.exit_code, 0, result.stderr or result.stdout)
 
         self.assertEqual(self._read_results(container_output), [
             {
@@ -410,8 +426,12 @@ inference:
         self.assertEqual(len(self._vlm_client().frame_calls), 1)
 
     def test_explicit_missing_config_does_not_fall_back(self) -> None:
+        missing_cfg = str(self.tmp / "does-not-exist.yaml")
         with self.assertRaises(ConfigError):
-            main.main(config=str(self.tmp / "does-not-exist.yaml"))
+            main.run_pipeline(config=missing_cfg)
+        result = CliRunner().invoke(main.app, ["run", "--config", missing_cfg])
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("Pipeline config not found", result.stderr)
 
     def test_explicit_default_filename_does_not_use_mounted_config(self) -> None:
         local_dir = self.tmp / "config"
@@ -423,12 +443,21 @@ inference:
             patch("video_captioning.cli._project_root", return_value=self.tmp),
             patch("video_captioning.config.pipeline.CONTAINER_CONFIG_PATH", mounted_config),
         ):
-            main.main(
-                config="config/pipeline.yaml",
-                tasks=str(self.tasks_path),
-                output=str(self.tmp / "out" / "results.json"),
+            result = CliRunner().invoke(
+                main.app,
+                [
+                    "run",
+                    "--config", "config/pipeline.yaml",
+                    "--tasks", str(self.tasks_path),
+                    "--output", str(self.tmp / "out" / "results.json"),
+                ],
             )
+            self.assertEqual(result.exit_code, 0, result.stderr or result.stdout)
         self.assertEqual(len(self._vlm_client().grid_calls), 2)
+
+    def test_skip_download_flag_disables_network_downloads(self) -> None:
+        self._run(self._write_config("grid"), skip_download=True)
+        self.assertEqual(self.downloads, [("v1", True), ("v2", True)])
 
 
 def _init_with_vlm_response(response: str):

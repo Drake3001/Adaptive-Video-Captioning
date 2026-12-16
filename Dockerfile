@@ -29,4 +29,4 @@ ENV PATH="/app/.venv/bin:$PATH" \
 #   /config/pipeline.yaml  -> optional mounted config (overrides the baked one)
 # API keys are NOT baked into the image; pass them at runtime, e.g.
 #   docker run --env-file credentials/.env ...   or   -e OPENROUTER_API_KEY -e FIREWORKS_API_KEY
-CMD ["python", "-m", "video_captioning"]
+CMD ["video-caption", "run"]

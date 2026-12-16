@@ -280,7 +280,7 @@ class PublicBoundaryTests(unittest.TestCase):
     def test_benchmarks_are_not_part_of_the_package(self) -> None:
         self.assertIsNone(importlib.util.find_spec("video_captioning.benchmarks"))
         scripts = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["scripts"]
-        self.assertEqual(scripts, {"run": "video_captioning.cli:cli"})
+        self.assertEqual(scripts, {"video-caption": "video_captioning.cli:cli"})
         find = tomllib.loads((REPO / "pyproject.toml").read_text())["tool"]["setuptools"]["packages"]["find"]
         self.assertEqual((find["where"], find["include"]), (["src"], ["video_captioning*"]))
 

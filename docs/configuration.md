@@ -4,26 +4,39 @@ Configuration is split by responsibility:
 
 | What | Where | Validated by |
 |------|-------|--------------|
-| How videos are processed | Pipeline YAML | `video_captioning.config.PipelineConfig` |
-| Which tasks, where results and videos go | CLI arguments (`--tasks`, `--output`, `--videos_dir`, `--skip_download`) | `video_captioning.cli` |
+| How videos are processed | Pipeline YAML | `video_captioning.PipelineConfig` (`video-caption config validate`) |
+| Which tasks, where results and videos go | `video-caption run` CLI options (`--tasks`, `--output`, `--videos-dir`, `--skip-download`) | `video_captioning.cli` |
 | API keys and client fallbacks | Environment / `credentials/.env` | `video_captioning.inference.ModelSettings` |
 
-Loading and validating a YAML file needs no API keys and no task or video
-files. Keys are only read when model clients are created for a run.
+Loading and validating a YAML file needs no API keys, no network access, and no
+task or video files. Keys are only read when model clients are created for a
+run.
 
-```python
-from video_captioning.config import PipelineConfig
+From the command line, validate the resolved default configuration or an
+explicit YAML file offline (exits `0` with a summary of sampling, upload mode,
+prompt, and styles, or `2` on invalid YAML/schema without configuring logging or
+importing HTTP/model SDKs):
 
-cfg = PipelineConfig.from_yaml("config/pipeline.example.yaml")  # raises ConfigError
-cfg.preprocessing                      # a video_captioning.preprocessing.PreprocessingConfig
+```bash
+uv run video-caption config validate
+uv run video-caption config validate config/pipeline.example.yaml
 ```
 
-The `preprocessing` section is the preprocessing package's own
-`PreprocessingConfig`, so it can also be used on its own, without a pipeline
-file or API keys:
+From Python:
 
 ```python
-from video_captioning.preprocessing import PreprocessingConfig, VideoProcessor
+from video_captioning import PipelineConfig, load_pipeline_config
+
+cfg = PipelineConfig.from_yaml("config/pipeline.example.yaml")  # raises ConfigError
+default_cfg = load_pipeline_config()                            # resolves /config or config/pipeline.yaml
+cfg.preprocessing                                               # a PreprocessingConfig instance
+```
+
+The `preprocessing` section is the package's `PreprocessingConfig`, so it can
+also be used on its own without a pipeline file or API keys:
+
+```python
+from video_captioning import PreprocessingConfig, VideoProcessor
 
 config = PreprocessingConfig.model_validate({"sampling": {"method": "uniform", "fps": 2.0}})
 result = VideoProcessor(config).process("videos/demo.mp4")  # raises PreprocessingError
@@ -33,16 +46,20 @@ See [the example](../config/pipeline.example.yaml) for a starting point.
 
 ## Files and paths
 
-- With no `--config`, the CLI looks for `/config/pipeline.yaml` first, then
-  `config/pipeline.yaml` in the current directory and finally in the project
-  root. A supplied `--config` must resolve to a file; relative paths are
-  looked up in the current directory and then the project root.
-- `--tasks` defaults to `/input/tasks.json` when it exists, otherwise
-  `input/tasks.json`; `--output` defaults to `/output/results.json` when
-  `/output` exists, otherwise `output/results.json`; `--videos_dir` defaults
-  to `videos/`. Defaults are relative to the project root (`/app` in Docker),
-  explicit relative paths to the current directory.
-- With `--skip_download`, videos must already exist as
+- With no `--config` on `video-caption run` (or no `PATH` argument on
+  `video-caption config validate`), the CLI looks for `/config/pipeline.yaml`
+  first, then `config/pipeline.yaml` in the current directory and finally in
+  the project root. A supplied `--config` (or `PATH`) must resolve to a file;
+  relative paths are looked up in the current directory and then the project
+  root. (`video-caption preprocess` uses built-in `PreprocessingConfig()`
+  defaults unless `--config` is explicitly provided.)
+- On `video-caption run`, `--tasks` defaults to `/input/tasks.json` when it
+  exists, otherwise `input/tasks.json`; `--output` defaults to
+  `/output/results.json` when `/output` exists, otherwise
+  `output/results.json`; `--videos-dir` defaults to `videos/`. Defaults are
+  relative to the project root (`/app` in Docker), explicit relative paths to
+  the current directory.
+- With `--skip-download`, videos must already exist as
   `{videos_dir}/{task_id}{ext}`, where `ext` is the lowercased URL path
   extension or `.mp4`.
 

@@ -1,4 +1,4 @@
-# AMD benchmark examples
+# Video captioning benchmark examples
 #
 # Manual commands; no results are recorded here. Run from the repository root.
 # - Without --with-inference only fetching and preprocessing are measured
@@ -7,7 +7,7 @@
 #   settings except execution, so the two can be compared directly.
 # - Keep videos/ and the tasks file unchanged between runs; add --skip-download
 #   once the videos are present.
-# - Reports: output/benchmarks/bench_<stage>_<sampling>_<timestamp>.json;
+# - Reports: output/benchmarks/bench_<stage>_<sampling>_<mode>_<timestamp>.json;
 #   inspect with: uv run python -m benchmarks.show <report> [--task ID]
 
 

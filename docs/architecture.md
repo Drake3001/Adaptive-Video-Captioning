@@ -32,7 +32,9 @@ top-level `benchmarks/` directory of the checkout.
 
 | Module | Responsibility |
 |--------|----------------|
-| `cli.py`, `__main__.py`, `cli_logging.py` | Entry points, local/container path precedence, reading tasks and writing results; console logging for the commands only (importing the package configures no logging) with the `httpx`/`httpcore`/`openai` loggers capped at `WARNING`, also under `OPENAI_LOG=debug` |
+| `__init__.py` | Top-level public library surface (`Pipeline`, `PipelineConfig`, `load_pipeline_config`, `ConcurrencyConfig`, `ConfigError`, `VideoProcessor`, `PreprocessingConfig`, `PreprocessedVideo`, `PreprocessingError`, `VideoTask`, `InvalidTask`, `VideoResult`, `CaptionResult`, `TaskStatus`, `VideoMetadata`, `TaskOutcome`, `TaskMetrics`, `PreprocessOutcome`, `PreprocessMetrics`, `VideoStore`, `read_tasks`, `write_results`); zero HTTP/model SDK imports and zero logging side effects on import |
+| `cli/` (`__init__.py`, `main.py`, `paths.py`), `__main__.py` | Typer CLI `video-caption` (`run`, `preprocess`, `config validate`) and `python -m video_captioning` entry point; local/container path precedence (`/config/pipeline.yaml`, `/input/tasks.json`, `/output/results.json`), reading tasks, writing results, and exit-code mapping (`2` for configuration/input errors, `1` for output/preprocessing runtime failures) |
+| `cli_logging.py` | Structured console logging configured only by `video-caption run` and `benchmarks.run` — never by `video-caption preprocess`, `video-caption config validate`, or library imports; caps `httpx`/`httpcore`/`openai` loggers at `WARNING`, overriding `OPENAI_LOG=debug` |
 | `schemas/` | Pydantic contracts at the boundaries: `VideoTask`, `VideoMetadata`, per-prompt analysis models, `VideoResult`/`CaptionResult`; depends only on pydantic |
 | `config/` | Typed YAML (`PipelineConfig`: `preprocessing` (the preprocessing package's `PreprocessingConfig`), `inference.analysis/captions` with per-style overrides, `execution` (`ConcurrencyConfig`)), validation and config-file resolution; no paths, no secrets |
 | `storage/` | Local files and downloads: `read_tasks`, `write_results`/`write_json`, `VideoStore` (download into a directory, or look up existing `{task_id}{ext}` files) and the atomic `download_video`; knows nothing about models or pipeline stages |
@@ -44,23 +46,41 @@ top-level `benchmarks/` directory of the checkout.
 | `inference/client.py`, `config.py`, `settings.py` | The only `openai` SDK client code (`AsyncChatClient`/`ChatClient`, closable); provider resolution; `ModelSettings` (pydantic-settings, keys as `SecretStr`) from the environment / `credentials/.env` |
 | `inference/messages.py`, `parsing.py`, `prompts/` | OpenAI-style message building; JSON extraction from replies; packaged Markdown prompts (4 analysis prompts, 4 caption styles) loaded independently of the working directory |
 | `pipeline/` | Public `Pipeline` (`pipeline.py`): `from_config` creates clients only for the known styles the tasks request and closes them; the constructor takes injected parts. `orchestrator.py` runs the stages per task against small protocols (`Analyzer`, `CaptionWriter`, `VideoSource`, `PreprocessFn` in `contracts.py`); `execution.py` holds the stage limits and structured cancellation; `metrics.py` the per-task outcomes (`TaskOutcome`, `PreprocessOutcome`, `failed_stage`); `errors.py` turns exceptions into short, redacted `Category: detail` messages for results, reports and logs |
-| `benchmarks/` (top level, not installed) | `python -m benchmarks.run`: the pipeline YAML plus sampling choice and `--set` overrides, validated again; sequential and parallel modes differ only in `execution`; one path through `Pipeline.preprocess_detailed` (no model clients) or, opt-in, `run_detailed`; reports without URLs, paths, prompts or raw errors. `python -m benchmarks.show` prints a report. Uses only the public `config`, `pipeline` and `storage` APIs |
+| `benchmarks/` (top level, not installed) | `python -m benchmarks.run`: the pipeline YAML plus sampling choice and `--set` overrides, validated again; sequential and parallel modes differ only in `execution`; one path through `Pipeline.preprocess_detailed` (no model clients) or, opt-in, `run_detailed`; collision-free report filenames `bench_<stage>_<sampling>_<mode>_<timestamp>.json` (suffixed `_2`, `_3`, ... if already present); redacted reports without URLs, paths, prompts, raw errors, or unrecognized style names (redacted as `<unknown>`). `python -m benchmarks.show` prints a report. Uses only the public `cli_logging`, `config`, `inference`, `pipeline` and `storage` APIs |
 
-Dependencies point one way: `cli` → `pipeline` → `config`, `storage`;
-`pipeline` and `config` → `inference`, `preprocessing` → `schemas`.
-`inference` and `preprocessing` do not import each other, `config`,
-`pipeline` or `storage`; only `inference/client.py` creates SDK clients.
+Dependencies point one way: `__main__` → `cli` → `cli_logging`, `pipeline`,
+`config`, `storage`, `preprocessing`, `inference`, `schemas`; top-level
+`__init__` re-exports `pipeline`, `config`, `storage`, `preprocessing` and
+`schemas` without importing `cli` or `cli_logging`; `pipeline` → `config`,
+`storage`, `inference`, `preprocessing`, `schemas`; `config` → `inference`,
+`preprocessing`; `storage`, `inference` and `preprocessing` → `schemas`.
+`inference` and `preprocessing` do not import each other, `config`, `pipeline`,
+`storage` or `cli`; only `inference/client.py` creates SDK clients.
 
 ## Python API
 
 ```python
-from video_captioning.config import load_pipeline_config
-from video_captioning.pipeline import Pipeline
-from video_captioning.storage import read_tasks, write_results
+from video_captioning import (
+    Pipeline,
+    PreprocessingConfig,
+    VideoProcessor,
+    load_pipeline_config,
+    read_tasks,
+    write_results,
+)
+from video_captioning.inference import Captioner, StyleModel, VideoAnalyzer, create_async_chat_client
 
-async with Pipeline.from_config(load_pipeline_config(), videos_dir="videos") as pipeline:
+# End-to-end batch orchestration via top-level exports
+config = load_pipeline_config("config/pipeline.example.yaml")
+async with Pipeline.from_config(config, videos_dir="videos") as pipeline:
     results = await pipeline.run(read_tasks("input/tasks.json"))
 write_results(results, "output/results.json")
+
+# Standalone preprocessing + lower-level inference submodule
+video = VideoProcessor(PreprocessingConfig()).process("videos/demo.mp4")
+async with create_async_chat_client(provider="openrouter") as client:
+    analysis = await VideoAnalyzer(client, "detailed_chronological").analyze(video)
+    caption = await Captioner({"formal": StyleModel(client)}).caption(analysis, "formal")
 ```
 
 - `run(tasks)` returns one `VideoResult` per entry, in input order.
@@ -84,9 +104,12 @@ write_results(results, "output/results.json")
   repeatedly, e.g. in `__aexit__`, or in the very loop turn in which closing
   finishes) waits for it before re-raising its cancellation, and later calls
   wait for it too and see its error, if any.
-- Importing the package imports neither the `openai` SDK nor `httpx` and
-  changes no logging settings; the SDK is imported when a model client is
-  created (it then applies `OPENAI_LOG`). The CLI caps those loggers.
+- Importing `video_captioning` (or running `video-caption preprocess` or
+  `video-caption config validate`) imports neither the `openai` SDK nor
+  `httpx` and changes no logging settings; the SDK is imported only when a
+  model client is created (it then applies `OPENAI_LOG`) or when
+  `configure_cli_logging()` runs in `video-caption run` and `benchmarks.run`,
+  which caps those transport loggers at `WARNING`.
 
 ## Data flow
 
@@ -248,8 +271,9 @@ write_results(results, "output/results.json")
   its snapshot is released, and the pool is shut down in a thread, so the
   event loop keeps running; the run returns or propagates the cancellation
   only after the pool has shut down, also when cancelled repeatedly.
-- The CLI does not write intermediate analyses or images and does not
-  checkpoint in-progress tasks.
+- The CLI does not write intermediate analyses or images (`video-caption
+  preprocess` prints a one-line summary only) and does not checkpoint
+  in-progress tasks.
 
 This describes the implemented pipeline. The benchmarks record timings,
 counts and statuses, not caption-quality scores or comparative performance

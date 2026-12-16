@@ -95,10 +95,11 @@ uv run --frozen python -m unittest discover -s tests
 uv run --frozen run --help
 ```
 
-The test suite does not call external model APIs. Use `bench-preprocessing`
-(`bench`) to measure video preprocessing, or `bench-model` (`bench2`) to
-include configured model calls. See the [command reference](SCRIPT_README.md)
-for the sampling method used by each benchmark mode.
+The test suite does not call external model APIs. To measure the pipeline,
+run the benchmarks from the checkout (they are not installed with the
+package): `uv run python -m benchmarks.run --skip-download` measures fetching
+and preprocessing without any model; add `--with-inference` to include the
+configured model calls. See the [command reference](SCRIPT_README.md).
 
 ## Pipeline API
 

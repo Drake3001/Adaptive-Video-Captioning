@@ -10,87 +10,66 @@ uv sync --frozen
 
 ---
 
-## `bench-preprocessing` (alias: `bench`)
+## Benchmarks: `python -m benchmarks.run`
 
-**Purpose:** Benchmark `uniform` preprocessing (OpenCV sampling, duplicate
-pruning and grid encoding). Processes videos sequentially and makes no model
-calls. Downloads default to `{task_id}.mp4` when the URL has no file extension.
-
-**Defined in:** `pyproject.toml` → `[project.scripts]`
-
-**Usage:**
+**Purpose:** Measure the caption pipeline on a tasks file. The benchmarks live
+in the top-level `benchmarks/` directory of the checkout and are not part of
+the installed package; they drive the public `Pipeline` API
+(`preprocess_detailed`, or `run_detailed` with inference).
 
 ```bash
-uv run bench-preprocessing --tasks input/tasks.json --skip_download=True
-uv run bench-preprocessing --fps 2 --max_dim 384 --prune_threshold 8 --grid_cols 3 --grid_rows 3
-uv run bench-preprocessing --runs 3
-uv run bench-preprocessing --help
+uv run python -m benchmarks.run --tasks input/tasks.json --skip-download
+uv run python -m benchmarks.run --sampling proportional --set preprocessing.sampling.max_frames=16
+uv run python -m benchmarks.run --mode sequential --runs 3
+uv run python -m benchmarks.run --with-inference          # calls the configured models; may cost
+uv run python -m benchmarks.run --help
 ```
 
-**Arguments:**
-
-| Argument | Type | Default | Description |
-|----------|------|---------|-------------|
-| `--tasks` | str | `input/tasks.json` | Path to tasks JSON file (always read) |
-| `--videos_dir` | str | `videos` | Directory for downloaded videos |
-| `--output_dir` | str | `output` | Base output directory; reports go to `output/processing/` |
-| `--fps` | float | `1.0` | Target frames per second to sample |
-| `--max_dim` | int | `512` | Max longest edge when resizing frames |
-| `--prune_threshold` | float | `5.0` | Min mean abs-diff to keep a frame (drops near-duplicates) |
-| `--grid_cols` | int | `4` | Columns in each base64 grid montage |
-| `--grid_rows` | int | `4` | Rows in each base64 grid montage |
-| `--max_frames` | int | `240` | Safety cap on sampled frames |
-| `--skip_download` | bool | `False` | Skip download; assume `videos/{task_id}.ext` exists |
-| `--runs` | int | `1` | Repeat full benchmark N times |
-
-**Output:** `output/processing/bench_YYYYMMDD_HHMMSS.json` with run parameters, per-video metadata, frame/grid counts, and per-phase timings.
-
----
-
-## `bench-model` (alias: `bench2`)
-
-Measures preprocessing and VLM requests using grid images. It does not run
-caption generation or score model quality. It reads model credentials and
-defaults from the environment, not pipeline YAML. Model calls may incur charges.
-
-```bash
-uv run bench-model --skip_download=True --prompt detailed_chronological --max_frames 32
-uv run bench-model --sequential=True --include_responses=True
-uv run bench-model --help
-```
-
-It accepts the input, output, frame and repeat arguments listed for
-`bench-preprocessing`, plus:
+By default only fetching and preprocessing are measured: no model client is
+created and no API key is needed. `--with-inference` runs analysis and
+captions too.
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `--prompt` | all analysis prompts | Limit the run to one named prompt |
-| `--include_responses` | `False` | Include full model responses in the JSON report |
-| `--temperature`, `--max_tokens`, `--timeout_seconds` | model defaults | Override model settings |
-| `--sequential` | `False` | Use sequential execution and `uniform` preprocessing |
-| `--max_download_workers` | `2` | Download limit in parallel mode |
-| `--max_preprocess_workers` | automatic | Preprocessing process count in parallel mode |
-| `--max_inference_workers` | `3` | Concurrent VLM requests in parallel mode |
+| `--config` | as `run` | Pipeline YAML; its settings are kept |
+| `--tasks` | `input/tasks.json` | Tasks JSON |
+| `--videos-dir` | `videos` | Download directory, or location of local videos |
+| `--skip-download` | off | Read existing `{task_id}{ext}` files |
+| `--mode` | `both` | `sequential` (one video at a time, every stage limit 1), `parallel` (configured `execution`) or `both` |
+| `--sampling` | `config` | `uniform`, `gaussian`, `proportional`, or `config` to keep the YAML's choice |
+| `--set KEY=VALUE` | none | Override a config value (YAML syntax, repeatable), e.g. `preprocessing.reading.max_dim=384` |
+| `--runs` | `1` | Repetitions per mode |
+| `--with-inference` | off | Run the full pipeline (VLM analysis and captions) |
+| `--include-captions` | off | Keep caption texts in the report (needs `--with-inference`) |
+| `--output-dir` | `output/benchmarks` | Report directory |
 
-Parallel mode uses `adaptive` preprocessing, so `--fps` and `--prune_threshold`
-are accepted but only affect sequential mode. A parallel versus sequential
-comparison therefore also changes the sampling method.
+Both modes use identical settings except `execution`. Gaussian selection gets
+the fixed seed `0` unless the configuration or `--set` provides one;
+proportional selection is deterministic and takes no seed. Every combination
+is validated like a pipeline YAML. Per-style caption overrides keep their
+meaning: an omitted key inherits, an explicit `null` stays `null`.
 
-Reports identify tasks by `task_id` only; video URLs are not written.
+**Report** (`output/benchmarks/bench_<stage>_<sampling>_<timestamp>.json`):
+the effective preprocessing and execution settings of each mode (plus
+inference settings with `--with-inference`), and per run and overall: status
+and `failed_stage` counts, wall time, throughput, and per-stage `n`, mean,
+median, p95 (nearest rank) and max. Statistics cover only tasks with a
+measurement (`n`); failed tasks without one are counted, never averaged in as
+zeros. Task records hold ids, statuses, timings, frame counts and video
+metadata; no URLs, file paths, secrets, prompts, raw error texts (only the
+error category) or caption texts (unless `--include-captions`).
 
-Reports are written to `output/vlm_output/bench_YYYYMMDD_HHMMSS.json` by default.
-They include per-task timings, input counts, prompt-level response previews and
-statuses, plus optional full responses. No measured results are bundled here.
-See [manual benchmark examples](test_suite.txt) for commands that vary these settings.
+Keep the videos and tasks unchanged between runs: each fetch reads a private
+snapshot of its file, but nothing ties separate runs to the same contents.
 
-## `show-output`
-
-Print the model outputs recorded for one task in a `bench-model` report.
-Bare filenames are also resolved under `output/vlm_output/`.
+Inspect a report:
 
 ```bash
-uv run show-output --file bench_YYYYMMDD_HHMMSS.json --task_id demo
+uv run python -m benchmarks.show output/benchmarks/bench_preprocess_config_<timestamp>.json
+uv run python -m benchmarks.show <report> --task demo
 ```
+
+See [manual benchmark examples](test_suite.txt) for comparisons.
 
 ---
 

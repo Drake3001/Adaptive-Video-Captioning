@@ -3,17 +3,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from video_captioning.inference import Prompt
-from video_captioning.benchmarks.model import run_model_benchmark_tasks
-from video_captioning.preprocessing import PreprocessingConfig, UploadMode
+from video_captioning.preprocessing import UploadMode
 from video_captioning.preprocessing.types import GridImage, PreprocessedVideo, VideoMetadata
-from video_captioning.inference.messages import build_frame_grids_messages
 from video_captioning.config import ConcurrencyConfig
 from video_captioning.pipeline import Pipeline
 from video_captioning.storage import VideoStore
 from video_captioning.schemas import CaptionResult, GenericAnalysis, VideoTask
-
-TEST_PROMPT = Prompt(name="test", system="System", user="User")
 
 
 async def run_pipeline(tasks, *, analyzer, captioner, config=ConcurrencyConfig()):
@@ -106,72 +101,6 @@ class AsyncPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([video.metadata.path for video in analyzer.videos], ["videos/v1.mp4", "videos/v2.mp4"])
         self.assertEqual([style for style, _ in captioner.calls], ["formal", "formal"])
         self.assertTrue(all(analysis.model_dump() == {"ok": True} for _, analysis in captioner.calls))
-
-    @patch("video_captioning.benchmarks.model.run_model_benchmark_task")
-    async def test_run_bench_tasks_runs_all_tasks(
-        self,
-        run_bench_task: AsyncMock,
-    ) -> None:
-        run_bench_task.side_effect = [
-            {"task_id": "v1", "status": "ok"},
-            {"task_id": "v2", "status": "ok"},
-        ]
-
-        model_client = AsyncMock()
-        tasks = [
-            VideoTask(task_id="v1", video_url="https://example.test/v1.mp4"),
-            VideoTask(task_id="v2", video_url="https://example.test/v2.mp4"),
-        ]
-
-        with patch("video_captioning.pipeline.execution.ProcessPoolExecutor", return_value=MagicMock()):
-            results = await run_model_benchmark_tasks(
-                tasks,
-                model_client=model_client,
-                videos_dir=Path("videos"),
-                skip_download=True,
-                prompts=[TEST_PROMPT],
-                include_responses=False,
-                preprocessing=PreprocessingConfig(),
-            )
-
-        self.assertEqual(len(results), 2)
-        self.assertEqual(run_bench_task.await_count, 2)
-
-    @patch("video_captioning.pipeline.execution.StageWorkers.preprocess")
-    @patch("video_captioning.pipeline.execution.StageWorkers.download")
-    async def test_model_benchmark_passes_grid_metadata_and_keeps_report_shape(
-        self, download_video: AsyncMock, preprocess_video: AsyncMock
-    ) -> None:
-        download_video.return_value = Path("videos/v1.mp4")
-        payload = _preprocessed_payload("v1")
-        preprocess_video.return_value = payload
-        client = MagicMock()
-        client.chat = AsyncMock(return_value='{"summary":"ok"}')
-        task = VideoTask(task_id="v1", video_url="https://example.test/v1.mp4")
-        preprocessing = PreprocessingConfig.model_validate({"sampling": {"method": "uniform"}})
-        with patch("video_captioning.pipeline.execution.ProcessPoolExecutor"):
-            (report,) = await run_model_benchmark_tasks(
-                [task],
-                model_client=client,
-                videos_dir=Path("videos"),
-                skip_download=True,
-                prompts=[TEST_PROMPT],
-                include_responses=True,
-                preprocessing=preprocessing,
-            )
-        preprocess_video.assert_awaited_once_with("v1", Path("videos/v1.mp4"), preprocessing)
-        client.chat.assert_awaited_once_with(
-            build_frame_grids_messages(
-                ["grid1"], TEST_PROMPT.system, TEST_PROMPT.user, grids_meta=payload.grids_meta
-            )
-        )
-        self.assertEqual(report["metadata"]["resolution"], "1920x1080")
-        self.assertEqual(report["counts"], {
-            "sampled": 6, "post_pruned": 6, "grids": 1, "model_requests": 1,
-        })
-        self.assertEqual(report["status"], "ok")
-        self.assertTrue(report["outputs"][0]["valid_json"])
-        self.assertEqual(report["outputs"][0]["response"], '{"summary":"ok"}')
 
     async def test_tasks_overlap_across_stages(self) -> None:
         events: list[str] = []

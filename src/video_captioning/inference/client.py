@@ -141,7 +141,7 @@ class AsyncChatClient(_ClientBase):
 
 
 class ChatClient(_ClientBase):
-    """Blocking variant of :class:`AsyncChatClient` (used by sequential benchmarks)."""
+    """Blocking variant of :class:`AsyncChatClient` for scripts."""
 
     def __init__(self, config: ModelConfig, *, sdk_client: OpenAI | None = None) -> None:
         super().__init__(config)

@@ -33,8 +33,3 @@ namespaces = false
 
 [project.scripts]
 run = "video_captioning.cli:cli"
-show-output = "video_captioning.benchmarks.show_output:cli"
-bench-preprocessing = "video_captioning.benchmarks.preprocessing:cli"
-bench-model = "video_captioning.benchmarks.model:cli"
-bench = "video_captioning.benchmarks.preprocessing:cli"
-bench2 = "video_captioning.benchmarks.model:cli"

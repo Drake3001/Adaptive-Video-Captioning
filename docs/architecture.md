@@ -27,7 +27,8 @@ flowchart TD
 
 ## Code boundaries
 
-All implementation code is in `src/video_captioning/`.
+All package code is in `src/video_captioning/`; the benchmarks are a separate
+top-level `benchmarks/` directory of the checkout.
 
 | Module | Responsibility |
 |--------|----------------|
@@ -43,7 +44,7 @@ All implementation code is in `src/video_captioning/`.
 | `inference/client.py`, `config.py`, `settings.py` | The only `openai` SDK client code (`AsyncChatClient`/`ChatClient`, closable); provider resolution; `ModelSettings` (pydantic-settings, keys as `SecretStr`) from the environment / `credentials/.env` |
 | `inference/messages.py`, `parsing.py`, `prompts/` | OpenAI-style message building; JSON extraction from replies; packaged Markdown prompts (4 analysis prompts, 4 caption styles) loaded independently of the working directory |
 | `pipeline/` | Public `Pipeline` (`pipeline.py`): `from_config` creates clients only for the known styles the tasks request and closes them; the constructor takes injected parts. `orchestrator.py` runs the stages per task against small protocols (`Analyzer`, `CaptionWriter`, `VideoSource`, `PreprocessFn` in `contracts.py`); `execution.py` holds the stage limits and structured cancellation; `metrics.py` the per-task outcomes (`TaskOutcome`, `PreprocessOutcome`, `failed_stage`); `errors.py` turns exceptions into short, redacted `Category: detail` messages for results, reports and logs |
-| `benchmarks/` | Separate preprocessing and preprocessing-plus-VLM commands; independent of the caption pipeline's YAML (to be moved out of the package) |
+| `benchmarks/` (top level, not installed) | `python -m benchmarks.run`: the pipeline YAML plus sampling choice and `--set` overrides, validated again; sequential and parallel modes differ only in `execution`; one path through `Pipeline.preprocess_detailed` (no model clients) or, opt-in, `run_detailed`; reports without URLs, paths, prompts or raw errors. `python -m benchmarks.show` prints a report. Uses only the public `config`, `pipeline` and `storage` APIs |
 
 Dependencies point one way: `cli` → `pipeline` → `config`, `storage`;
 `pipeline` and `config` → `inference`, `preprocessing` → `schemas`.
@@ -250,5 +251,6 @@ write_results(results, "output/results.json")
 - The CLI does not write intermediate analyses or images and does not
   checkpoint in-progress tasks.
 
-This describes the implemented pipeline. The benchmarks record timings and
-responses, not caption-quality scores or comparative performance claims.
+This describes the implemented pipeline. The benchmarks record timings,
+counts and statuses, not caption-quality scores or comparative performance
+claims.
